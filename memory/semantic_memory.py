@@ -169,6 +169,7 @@ class SemanticMemorySystem:
         event_text = self.format_event_for_embedding(event)
 
         metadata = {
+            "event_id": str(event.get("event_id") or ""),
             "timestamp": str(event.get("timestamp", "")),
             "intent": str(event.get("intent", "")),
             "target": str(event.get("target", "")),
@@ -181,7 +182,7 @@ class SemanticMemorySystem:
             metadata=metadata
         )
 
-        doc_id = str(uuid.uuid4())
+        doc_id = str(event.get("event_id") or uuid.uuid4().hex)
 
 
         write_start = time.perf_counter()

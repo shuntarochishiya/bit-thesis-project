@@ -26,11 +26,12 @@ PUBLIC_EVENT_REPORTS = {
 # Potential scenarios drawn from EventAgent's existing event IDs. Rumors are
 # explicitly unconfirmed, and NEVER inserted into recent_events/pending_events.
 RUMOR_TEMPLATES = {
-    "strange_noise": "Some travelers speak of strange sounds outside town, but I can't confirm that.",
-    "bandit_roadblock": "There is talk of bandits on the roads, though I have no confirmed report.",
-    "old_ruin_discovery": "People speculate about forgotten ruins, but I have no proof of any discovery.",
-    "merchant_cart": "Some say a trading caravan might pass through soon, but that's only a rumor.",
-    "traveler_in_need": "I've heard speculation that a traveler might need help somewhere, but nothing is confirmed.",
+    # Plot seeds, not lines for the NPC to repeat. All are unconfirmed reports.
+    "strange_noise": "Unexplained sounds have been reported outside town after dark; their source is unknown.",
+    "bandit_roadblock": "A road used by travelers may have been blocked by armed bandits, stranding people or goods.",
+    "old_ruin_discovery": "Someone may have found the remains of an old structure in the surrounding lands.",
+    "merchant_cart": "A trading wagon may be traveling toward the settlement with unexpected cargo.",
+    "traveler_in_need": "A traveler may be stranded or in danger somewhere along the routes near town.",
 }
 assert set(PUBLIC_EVENT_REPORTS) <= set(EventAgent.EVENT_DESCRIPTIONS)
 assert set(RUMOR_TEMPLATES) <= set(EventAgent.EVENT_DESCRIPTIONS)

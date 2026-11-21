@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from threading import Lock
+from uuid import uuid4
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -18,6 +19,7 @@ app = FastAPI(
 
 game = OrchestrationAgent()
 turn_lock = Lock()
+BACKEND_INSTANCE_ID = uuid4().hex
 
 # Locations currently supported by the prototype.
 # Expand this set when new Unity scenes become real game locations.
@@ -57,7 +59,7 @@ class ResetRequest(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "DynAgentGame API"}
+    return {"status": "ok", "service": "DynAgentGame API", "instance_id": BACKEND_INSTANCE_ID}
 
 
 @app.post("/interact", response_model=InteractionResponse)
@@ -131,13 +133,14 @@ def sync_location(data: LocationRequest) -> dict[str, Any]:
             # Let ContextManager observe the authoritative location change.
             # update_after_turn already contains the project's scene-transition
             # logic that clears stale targets/conversations when location changes.
-            game.context_manager.update_after_turn(
-                player_input=f"[Unity scene sync: {location}]",
-                intent="scene_transition",
-                target=None,
-                system_result=f"Location synchronized to {location}.",
-                game_state=state_after,
-            )
+            if previous_location != location:
+                game.context_manager.update_after_turn(
+                    player_input=f"[Unity scene sync: {location}]",
+                    intent="scene_transition",
+                    target=None,
+                    system_result=f"Location synchronized to {location}.",
+                    game_state=state_after,
+                )
 
             context_after = game.context_manager.get_context()
 

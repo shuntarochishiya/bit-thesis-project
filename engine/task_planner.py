@@ -12,14 +12,16 @@ from typing import Any, Dict, List
 
 from engine.dag_scheduler import DAGScheduler
 from engine.tool_contracts import ToolContractRegistry
+from engine.agent_composition import CompositeAgentCompiler
 
 
 class TaskPlanner:
-    def __init__(self, template_path: str = "task_templates.json"):
+    def __init__(self, template_path: str = "task_templates.json", composite_templates=None):
         self.template_path = template_path
         self.templates = self.load_templates()
         self.scheduler = DAGScheduler()
         self.tool_contracts = ToolContractRegistry()
+        self.composite_compiler = CompositeAgentCompiler(composite_templates)
 
     def load_templates(self) -> Dict[str, Any]:
         try:
@@ -122,6 +124,7 @@ class TaskPlanner:
                 if has_player_history:
                     plan = self._add_npc_memory_node(plan)
 
+        plan = self.composite_compiler.expand(plan)
         self.tool_contracts.validate_plan(plan)
         self.scheduler.validate_plan(plan)
         return plan

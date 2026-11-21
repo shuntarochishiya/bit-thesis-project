@@ -61,6 +61,7 @@ class GameStateManager:
         self.audit_log: List[Dict[str, Any]] = []
 
         self._lock = RLock()
+        self._storage_revision = 0
         self._store = SQLiteStateStore(persistence_path) if persistence_path else None
         if self._store:
             loaded = self._store.load("game")
@@ -71,15 +72,20 @@ class GameStateManager:
                 self.version = loaded["version"]
                 self.snapshots = loaded["snapshots"]
                 self.audit_log = loaded["audit_log"]
+                self._storage_revision = loaded.get("storage_revision", 0)
             else:
                 self._persist()
 
     def _persist(self):
         if self._store:
+            next_revision = self._storage_revision + 1
             self._store.save("game", {
                 "state": self.state, "version": self.version,
                 "snapshots": self.snapshots, "audit_log": self.audit_log,
-            })
+                "storage_revision": next_revision,
+            }, expected_revision=self._storage_revision)
+            # Advance only after the SQLite transaction commits successfully.
+            self._storage_revision = next_revision
 
     # ============================================================
     # STATE ACCESS
@@ -248,6 +254,7 @@ class GameStateManager:
                 expected_version is not None
                 and expected_version != self.version
             ):
+                print(f"[STATE CAS] rejected version_conflict expected={expected_version} actual={self.version} source={source}")
                 return False
 
             if not isinstance(updates, dict):
@@ -263,6 +270,7 @@ class GameStateManager:
             candidate_state.update(copy.deepcopy(updates))
 
             if not self._validate_state_data(candidate_state):
+                print(f"[STATE CAS] rejected invalid_state source={source} version={self.version}")
                 return False
 
             changes = self.calculate_state_changes(
@@ -293,7 +301,37 @@ class GameStateManager:
                 self.version -= 1
                 self.audit_log.pop()
                 raise
+            print(f"[STATE CAS] committed version={self.version} source={source} fields={','.join(sorted(changes))}")
             return True
+
+    def atomic_update(
+        self,
+        build_updates,
+        source: str = "unknown",
+        reason: str = "",
+        expected_version: Optional[int] = None,
+    ) -> bool:
+        """Compute and commit a state-dependent action under one lock.
+
+        ``build_updates`` receives a deep-copy of the *current* state and
+        returns a dict of field updates or None to reject the action. This
+        avoids the read/compute/write race for monetary transactions. Do not
+        perform network calls or other external side effects in the callback.
+        A persistence conflict raises StateStoreConflictError; callers must
+        reload before retrying, never blindly repeat a purchase.
+        """
+        if not callable(build_updates):
+            raise TypeError("build_updates must be callable")
+        with self._lock:
+            if expected_version is not None and expected_version != self.version:
+                return False
+            updates = build_updates(copy.deepcopy(self.state))
+            if updates is None or not isinstance(updates, dict):
+                return False
+            return self.update_state(
+                updates, source=source, reason=reason,
+                expected_version=self.version,
+            )
 
     # ============================================================
     # STATE CHANGE TRACKING

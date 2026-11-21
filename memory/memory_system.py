@@ -1,3 +1,7 @@
+import os
+import tempfile
+import uuid
+import pathlib
 import json
 import re
 from datetime import datetime
@@ -17,6 +21,14 @@ class MemorySystem:
             with open(self.memory_path, "r", encoding="utf-8") as file:
                 data = json.load(file)
             self.events = data if isinstance(data, list) else []
+            # One-time migration: durable event identities
+            legacy_changed = False
+            for event in self.events:
+                if isinstance(event, dict) and not event.get("event_id"):
+                    event["event_id"] = uuid.uuid4().hex
+                    legacy_changed = True
+            if legacy_changed:
+                self.save_memory()
         except FileNotFoundError:
             self.events = []
             self.save_memory()
@@ -26,8 +38,22 @@ class MemorySystem:
             self.save_memory()
 
     def save_memory(self):
-        with open(self.memory_path, "w", encoding="utf-8") as file:
-            json.dump(self.events, file, indent=2, ensure_ascii=False)
+        path = pathlib.Path(self.memory_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=str(path.parent),
+                prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as file:
+                temporary = file.name
+                json.dump(self.events, file, indent=2, ensure_ascii=False)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
 
     def add_event(
         self,
@@ -40,6 +66,7 @@ class MemorySystem:
     ):
         state_changes = self.calculate_state_changes(state_before, state_after)
         memory_item = {
+            "event_id": uuid.uuid4().hex,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "player_input": player_input,
             "intent": intent,

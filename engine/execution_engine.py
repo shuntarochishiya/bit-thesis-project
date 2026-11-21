@@ -1,3 +1,5 @@
+from engine.transaction_memory_outcome import annotate_service_memory
+from engine.atomic_tavern_transaction import commit_tavern_action
 from typing import Dict, Any, List, Callable
 import copy
 import time
@@ -10,6 +12,9 @@ from memory.semantic_memory import SemanticMemorySystem
 from engine.execution_logger import ExecutionLogger
 from engine.fallback_manager import FallbackManager
 from engine.dag_scheduler import DAGScheduler
+from engine.event_readonly_batch import evaluate_readonly_batch
+from engine.event_precondition_batch import evaluate_precondition_batch
+from engine.unified_dag_dispatcher import UnifiedDAGDispatcher
 from engine.tool_runtime import ToolRuntime, PRECONDITION_SPEC
 
 from agents.combat_agent import CombatAgent
@@ -524,7 +529,8 @@ class ExecutionEngine:
     @staticmethod
     def _print_turn_profile(
         turn_started: float,
-        task_timings: List[Dict[str, Any]]
+        task_timings: List[Dict[str, Any]],
+        architecture_trace: Dict[str, Any] | None = None,
     ) -> None:
         """Prints a summary of all task timings for the current turn."""
 
@@ -552,6 +558,20 @@ class ExecutionEngine:
         print("-" * 72)
         print(f"TOTAL TURN TIME: {total_seconds:.3f}s")
         print("-" * 72 + "\n")
+
+        if architecture_trace is not None:
+            task_count = architecture_trace["task_count"]
+            parallel_count = architecture_trace["parallel_preconditions"]
+            print("[ARCHITECTURE TRACE] completion")
+            print(f"  Executed tasks: {len(task_timings)}/{task_count}")
+            print(f"  Fallbacks used: {architecture_trace['fallbacks']}")
+            print(f"  Precondition parallel batches: {parallel_count}")
+            print(f"  Precondition scheduler events: {architecture_trace['precondition_events']}")
+            print(f"  Peak in-flight preconditions: {architecture_trace['precondition_peak_running']}")
+            print(f"  Parallel read-only batches: {architecture_trace['parallel_readonly_batches']}")
+            print(f"  Peak in-flight read-only tasks: {architecture_trace['readonly_peak_running']}")
+            print(f"  Measured turn time: {total_seconds:.3f}s")
+            print("[/ARCHITECTURE TRACE]\n")
 
     def _run_precondition_check(
         self,
@@ -590,6 +610,22 @@ class ExecutionEngine:
         )
 
 
+    def _retrieve_semantic_for_turn(self, player_input: str, intent: str, target: str, task_id: str) -> Any:
+        'Read-only memory lookup with the existing retry policy.'
+        npc_scope = target if intent in {"dialogue_action", "persuasion_action"} and target else None
+        for attempt in range(1, 3):
+            try:
+                result = self.semantic_memory_system.retrieve_relevant_events(
+                    query=player_input, k=5, npc_id=npc_scope)
+                if attempt > 1:
+                    print(f"[RETRY SUCCESS] {task_id} attempt={attempt}")
+                return result
+            except (TimeoutError, ConnectionError, OSError) as error:
+                print(f"[RETRY] {task_id} attempt={attempt}/2 error={type(error).__name__}: {error}")
+                if attempt == 2:
+                    raise
+                time.sleep(0.15)
+
     def execute_plan(
         self,
         plan: List[Dict[str, Any]],
@@ -614,6 +650,31 @@ class ExecutionEngine:
         execution_levels = self.dag_scheduler.build_execution_levels(plan)
         formatted_execution_levels = self.dag_scheduler.format_execution_levels(execution_levels)
         self.execution_logger.set_dag_execution_levels(formatted_execution_levels)
+
+        # Observable architecture trace: scheduling estimates are explicitly
+        # distinct from measured task timings reported after execution.
+        composite_groups: Dict[str, List[str]] = {}
+        for task in plan:
+            task_id = task["task_id"]
+            if "." in task_id:
+                parent_id, _ = task_id.split(".", 1)
+                composite_groups.setdefault(parent_id, []).append(task_id)
+        scores = self.dag_scheduler.critical_path_scores(plan)
+        architecture_trace: Dict[str, Any] = {
+            "task_count": len(plan), "fallbacks": 0, "parallel_preconditions": 0,
+            "precondition_events": 0, "precondition_peak_running": 0,
+            "parallel_readonly_batches": 0, "readonly_peak_running": 0,
+        }
+        print("[ARCHITECTURE TRACE] planned")
+        print(f"  Tasks: {len(plan)}; DAG levels: {len(execution_levels)}")
+        print(f"  Composite groups: {', '.join(composite_groups) if composite_groups else 'none'}")
+        for parent_id, child_ids in composite_groups.items():
+            print(f"  Expanded {parent_id}: {', '.join(child_ids)}")
+        if scores:
+            print(f"  Estimated critical path cost: {max(scores.values()):.2f} (relative units)")
+        for level_number, level in enumerate(execution_levels, 1):
+            print(f"  Level {level_number}: {', '.join(task['task_id'] for task in level)}")
+        print("[/ARCHITECTURE TRACE]")
 
         # Retry events from earlier committed turns before this turn starts.
         self.reconcile_pending_npc_events()
@@ -697,44 +758,57 @@ class ExecutionEngine:
             "action_blocked": False
         }
 
-        for level in execution_levels:
-            # Compute independent read-only preconditions concurrently.
-            # State and execution_context are only committed by the main thread.
-            safe_tasks = [
-                {**task, "parallel_safe": True}
-                for task in level
-                if task["agent"] == "precondition"
-            ]
-            prepared_preconditions: Dict[str, Any] = {}
-
+        # Dependency-driven batches; stateful task execution remains on the main thread.
+        unified_dispatcher = UnifiedDAGDispatcher(self.dag_scheduler)
+        for level in unified_dispatcher.iter_batches(plan, completed_tasks):
+            # Compute read-only checks with event-driven scheduling;
+            # commit results on main thread in original DAG order.
+            # Run independent reads concurrently; commit on main engine thread.
+            safe_tasks = [task for task in level if task["agent"] in {"precondition", "semantic_memory"}]
+            prepared_readonly: Dict[str, Any] = {}
             if len(safe_tasks) >= 2:
                 level_state = self.game_state_manager.get_state()
 
-                def compute_precondition(task: Dict[str, Any]) -> Any:
+                def compute_readonly(task: Dict[str, Any]) -> Any:
                     try:
-                        # Each worker receives an isolated snapshot so accidental
-                        # mutation cannot affect another worker's input.
-                        return self._run_precondition_check(
-                            task=task,
-                            game_state=copy.deepcopy(level_state),
-                            player_input=player_input,
-                            intent=intent,
-                            target=target,
-                        )
+                        if task["agent"] == "precondition":
+                            return self._run_precondition_check(
+                                task=task, game_state=copy.deepcopy(level_state),
+                                player_input=player_input, intent=intent, target=target)
+                        return self._retrieve_semantic_for_turn(
+                            player_input, intent, target, task["task_id"])
                     except Exception as error:
-                        # Preserve the existing per-task fallback handling.
-                        return error
+                        return error  # Handle via existing fallback on main thread.
 
-                print(
-                    f"[DAG PARALLEL] Running "
-                    f"{len(safe_tasks)} independent tasks"
-                )
-
-                prepared_preconditions = self.dag_scheduler.execute_level(
-                    level=safe_tasks,
-                    run_task=compute_precondition,
-                    max_workers=4,
-                )
+                precondition_ids = {t["task_id"] for t in safe_tasks if t["agent"] == "precondition"}
+                if len(precondition_ids) >= 2:
+                    architecture_trace["parallel_preconditions"] += 1
+                architecture_trace["parallel_readonly_batches"] += 1
+                print(f"[DAG PARALLEL] Running {len(safe_tasks)} independent read-only tasks")
+                batch = evaluate_readonly_batch(
+                    scheduler=self.dag_scheduler, level=safe_tasks,
+                    compute=compute_readonly, max_workers=4,
+                    resource_limits={"precondition": 4, "semantic_memory": 1})
+                prepared_readonly = batch.results
+                running_preconditions = peak_preconditions = 0
+                for event in batch.events:
+                    if event["task_id"] in precondition_ids:
+                        architecture_trace["precondition_events"] += 1
+                        if event["event"] == "started":
+                            running_preconditions += 1
+                            peak_preconditions = max(peak_preconditions, running_preconditions)
+                        elif event["event"] in {"completed", "failed"}:
+                            running_preconditions -= 1
+                architecture_trace["precondition_peak_running"] = max(
+                    architecture_trace["precondition_peak_running"], peak_preconditions)
+                architecture_trace["readonly_peak_running"] = max(
+                    architecture_trace["readonly_peak_running"], batch.peak_running)
+                print("[EVENT-DRIVEN READONLY]")
+                for event in batch.events:
+                    print(f"  +{event['offset_seconds']:.4f}s {event['event']}: {event['task_id']}")
+                print(f"  Peak in-flight: {batch.peak_running}")
+                print(f"  Batch evaluation: {batch.elapsed_seconds:.4f}s")
+                print("[/EVENT-DRIVEN READONLY]")
 
             for task in level:
                 task_id = task["task_id"]
@@ -774,8 +848,8 @@ class ExecutionEngine:
                         completed_tasks[task_id] = validation_result
 
                     elif agent_type == "precondition":
-                        if task_id in prepared_preconditions:
-                            result = prepared_preconditions.pop(task_id)
+                        if task_id in prepared_readonly:
+                            result = prepared_readonly.pop(task_id)
                             if isinstance(result, Exception):
                                 raise result
                         else:
@@ -810,41 +884,13 @@ class ExecutionEngine:
                         completed_tasks[task_id] = result
 
                     elif agent_type == "semantic_memory":
-                        # Keep the retrieval query focused on the player's words.
-                        # Including the entire state can accidentally trigger an
-                        # unrelated event-type classifier (e.g. drink_order).
-                        semantic_query = player_input
-
-                        # Dialogue and persuasion use interaction history scoped
-                        # to the addressed NPC. World tasks retain global search.
-                        npc_memory_scope = (
-                            target
-                            if intent in {"dialogue_action", "persuasion_action"} and target
-                            else None
-                        )
-
-                        # Retry only this read-only operation. Never retry
-                        # state-changing actions: they may already have committed.
-                        max_memory_attempts = 2
-                        for memory_attempt in range(1, max_memory_attempts + 1):
-                            try:
-                                semantic_memory_results = self.semantic_memory_system.retrieve_relevant_events(
-                                    query=semantic_query,
-                                    k=5,
-                                    npc_id=npc_memory_scope,
-                                )
-                                if memory_attempt > 1:
-                                    print(f"[RETRY SUCCESS] {task_id} attempt={memory_attempt}")
-                                break
-                            except (TimeoutError, ConnectionError, OSError) as memory_error:
-                                print(
-                                    f"[RETRY] {task_id} attempt={memory_attempt}/"
-                                    f"{max_memory_attempts} error={type(memory_error).__name__}: "
-                                    f"{memory_error}"
-                                )
-                                if memory_attempt == max_memory_attempts:
-                                    raise
-                                time.sleep(0.15)
+                        if task_id in prepared_readonly:
+                            semantic_memory_results = prepared_readonly.pop(task_id)
+                            if isinstance(semantic_memory_results, Exception):
+                                raise semantic_memory_results
+                        else:
+                            semantic_memory_results = self._retrieve_semantic_for_turn(
+                                player_input, intent, target, task_id)
 
                         execution_context["semantic_memory_results"] = semantic_memory_results
                         self.execution_logger.set_semantic_memory_results(semantic_memory_results)
@@ -1548,36 +1594,14 @@ class ExecutionEngine:
                         if execution_context["action_blocked"]:
                             result = self.build_blocked_action_result(execution_context)
                         else:
-                            result = self.tavern_agent.execute(
-                                game_state, player_input=player_input
+                            result = commit_tavern_action(
+                                self.game_state_manager,
+                                self.tavern_agent,
+                                player_input,
+                                target=target,
                             )
-
-                        result_data = result.get("data", {})
-                        relationship_event = result_data.get("relationship_event")
-                        updates = dict(result["state_updates"])
-                        if result.get("success") and relationship_event and target:
-                            from uuid import uuid4
-                            pending = list(game_state.get("pending_npc_events", []))
-                            pending.append({
-                                "id": f"npc_tx_{uuid4().hex}",
-                                "npc_id": target,
-                                "event_type": relationship_event,
-                                "related_entity": result_data.get("related_entity", "player"),
-                                "source": result_data.get("memory_source", "experienced"),
-                                "confidence": float(result_data.get("memory_confidence", 1.0)),
-                            })
-                            updates["pending_npc_events"] = pending
-
-                        # Gold and outbox event commit together under one CAS.
-                        self.apply_state_updates(
-                            updates=updates,
-                            source="TavernAgent",
-                            reason=result["message"],
-                            snapshot_id=snapshot_id,
-                            expected_version=state_version,
-                        )
-                        if result.get("success") and relationship_event:
-                            self.reconcile_pending_npc_events()
+                            if result.get("success") and result.get("data", {}).get("relationship_event"):
+                                self.reconcile_pending_npc_events()
 
                         execution_result = result["message"]
                         player_response = result["message"]
@@ -1616,7 +1640,12 @@ class ExecutionEngine:
                                       + " origin_npc=" + str(record.get("origin_npc"))
                                       + " status=" + str(record.get("status")))
 
-                        self.semantic_memory_system.add_event(memory_item)
+                        semantic_event = annotate_service_memory(
+                            self.memory_system,
+                            memory_item,
+                            completed_tasks.get("execute_tavern_action") if intent == "tavern_action" else None,
+                        )
+                        self.semantic_memory_system.add_event(semantic_event)
 
                         memory_event_for_log = (
                             f"Player input: {player_input}. "
@@ -1689,7 +1718,8 @@ class ExecutionEngine:
                             )
                             self._print_turn_profile(
                                 turn_started=turn_started,
-                                task_timings=task_timings
+                                task_timings=task_timings,
+                                architecture_trace=architecture_trace,
                             )
 
                             return player_response
@@ -1736,7 +1766,8 @@ class ExecutionEngine:
                         )
                         self._print_turn_profile(
                             turn_started=turn_started,
-                            task_timings=task_timings
+                            task_timings=task_timings,
+                            architecture_trace=architecture_trace,
                         )
 
                         return narrative
@@ -1748,6 +1779,7 @@ class ExecutionEngine:
                     error_message = str(error)
 
                     self.execution_logger.add_error(task_id, error_message)
+                    architecture_trace["fallbacks"] += 1
                     self.execution_logger.add_fallback(task_id, fallback_name)
 
                     fallback_result = self.fallback_manager.handle_fallback(
@@ -1794,7 +1826,8 @@ class ExecutionEngine:
                         )
                         self._print_turn_profile(
                             turn_started=turn_started,
-                            task_timings=task_timings
+                            task_timings=task_timings,
+                            architecture_trace=architecture_trace,
                         )
                         return execution_result
 
@@ -1820,7 +1853,8 @@ class ExecutionEngine:
                         )
                         self._print_turn_profile(
                             turn_started=turn_started,
-                            task_timings=task_timings
+                            task_timings=task_timings,
+                            architecture_trace=architecture_trace,
                         )
 
                         return execution_result
@@ -1872,7 +1906,8 @@ class ExecutionEngine:
 
         self._print_turn_profile(
             turn_started=turn_started,
-            task_timings=task_timings
+            task_timings=task_timings,
+            architecture_trace=architecture_trace,
         )
 
         return final_response

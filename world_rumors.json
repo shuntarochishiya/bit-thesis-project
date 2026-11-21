@@ -1,29 +1,136 @@
 [
   {
     "rumor_id": "rumor_0001",
-    "story": "People speculate about forgotten ruins, but I have no proof of any discovery.",
+    "story": "Unexplained sounds have been reported outside town after dark; their source is unknown.",
     "keywords": [
-      "discovery",
-      "forgotten",
-      "proof",
-      "ruins",
-      "speculate"
+      "after",
+      "dark",
+      "outside",
+      "reported",
+      "sounds",
+      "source",
+      "their",
+      "town",
+      "unexplained"
     ],
     "origin_npc": "bartender",
     "source_type": "static_pool",
-    "pool_event_id": "old_ruin_discovery",
+    "pool_event_id": "strange_noise",
     "status": "unconfirmed",
     "location": "prototype_hub",
-    "offer_count": 2,
+    "offer_count": 1,
     "known_by": [
-      "bartender",
+      "bartender"
+    ],
+    "versions": {
+      "bartender": "I see the world as filled with whispers and shadows. The rumors of strange noises only deepen at night. People speak of a creature that could be anything — some say it's nothing but hungry animals gone awry, while others believe there might be something far older lurking beneath the earth. It lingers beyond sight in dark corners and by forgotten paths."
+    },
+    "created_at": "2026-11-21T12:12:41+00:00",
+    "tell_count": 2
+  },
+  {
+    "rumor_id": "rumor_0002",
+    "story": "A road used by travelers may have been blocked by armed bandits, stranding people or goods.",
+    "keywords": [
+      "armed",
+      "bandits",
+      "blocked",
+      "goods",
+      "road",
+      "stranding",
+      "travelers",
+      "used"
+    ],
+    "origin_npc": "merchant",
+    "source_type": "static_pool",
+    "pool_event_id": "bandit_roadblock",
+    "status": "unconfirmed",
+    "location": "prototype_hub",
+    "offer_count": 1,
+    "known_by": [
       "merchant"
     ],
     "versions": {
-      "bartender": "Those whispers of treasure hint at hidden riches buried beneath the ruins. Legends speak of ancient artifacts and priceless jewels said to have belonged to powerful rulers long ago. Each clue uncovered could be a key piece in solving this mystery, leading us closer to unraveling its secrets. What do you wish to know more about?",
-      "merchant": "Hello there! People speculate that some forgotten ruins might be hiding in the outskirts of our town. It's quite mysterious and intriguing, isn't it? But as much as I wish to share more, I don’t have any concrete proof or news about a discovery yet. Wouldn't you like me to fetch someone who knows better though?"
+      "merchant": "Hello there! Strange tales indeed. I hear whispers of a roadblock along the ancient Via Serpentis. Bandits have been known to roam these lands, and rumors say they’ve struck again. Some brave travelers tried to pass but were ambushed by a band of masked men with heavy armor—like iron-hard goblins or ogres! The last ones heard claimed their gold was swiped, their horses stolen, and no one knows if anyone survived the night. It's said this roadblock is just to test valor, or perhaps they’ve found an easy bounty for the bandit king’s coffers."
     },
-    "created_at": "2026-11-15T10:47:03+00:00",
-    "tell_count": 3
+    "created_at": "2026-11-21T12:28:28+00:00",
+    "tell_count": 1
+  },
+  {
+    "rumor_id": "rumor_0003",
+    "story": "Oh indeed! The whispers have grown louder. Some of the brave travelers who tried to cross that roadblock managed to gather a few details after they found themselves cornered. They say there were at least three masked figures, each as tall and imposing as trees—bigger than ogres but not quite giants! One traveler heard one figure speak in a deep, gravelly voice: \"The gold you sought lies under the next hill, hidden by an ancient curse.\" Another claimed they saw markings etched into stone near where the ambush took place. Yet another reported seeing what seemed like a ghost of some sort guiding their way out.",
+    "keywords": [
+      "after",
+      "ambush",
+      "ancient",
+      "another",
+      "bigger",
+      "brave",
+      "claimed",
+      "cornered",
+      "cross",
+      "curse",
+      "deep",
+      "details",
+      "each",
+      "etched",
+      "figure",
+      "figures",
+      "found",
+      "gather",
+      "ghost",
+      "giants",
+      "gold",
+      "gravelly",
+      "grown",
+      "guiding",
+      "hidden",
+      "hill",
+      "imposing",
+      "least",
+      "lies",
+      "like",
+      "louder",
+      "managed",
+      "markings",
+      "masked",
+      "next",
+      "ogres",
+      "place",
+      "quite",
+      "reported",
+      "roadblock",
+      "seeing",
+      "seemed",
+      "sort",
+      "sought",
+      "speak",
+      "stone",
+      "tall",
+      "than",
+      "their",
+      "themselves",
+      "three",
+      "took",
+      "travelers",
+      "trees",
+      "tried",
+      "under",
+      "voice",
+      "whispers"
+    ],
+    "origin_npc": "merchant",
+    "source_type": "llm_generated",
+    "pool_event_id": null,
+    "status": "unconfirmed",
+    "known_by": [
+      "merchant",
+      "player"
+    ],
+    "versions": {
+      "merchant": "Oh indeed! The whispers have grown louder. Some of the brave travelers who tried to cross that roadblock managed to gather a few details after they found themselves cornered. They say there were at least three masked figures, each as tall and imposing as trees—bigger than ogres but not quite giants! One traveler heard one figure speak in a deep, gravelly voice: \"The gold you sought lies under the next hill, hidden by an ancient curse.\" Another claimed they saw markings etched into stone near where the ambush took place. Yet another reported seeing what seemed like a ghost of some sort guiding their way out."
+    },
+    "created_at": "2026-11-21T12:30:33+00:00",
+    "tell_count": 1
   }
 ]

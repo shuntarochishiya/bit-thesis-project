@@ -606,10 +606,13 @@ class DialogueGeneratorAgent:
         request_kind = information_request_kind(player_input, target)
         if request_kind == "world_news":
             fact_guidance = (
-                "The player is asking for news: share an engaging story or rumor "
-                "in your own character voice. You may creatively invent rumors, "
-                "people and places. A rumor told in dialogue is not a mechanically "
-                "completed game event."
+                "The player is asking for news: tell a vivid, specific rumor "
+                "in your own character voice. Lead with what supposedly happened, "
+                "where, or to whom; give a memorable concrete detail and a reason "
+                "someone would care. Improvise people, places, motives and mysteries. "
+                "Keep uncertainty natural, without repetitively disclaiming that "
+                "nothing is proven or asking the player to supply the story. "
+                "A rumor is not a mechanically completed game event."
             )
         elif request_kind == "stock_updates":
             shipments = confirmed_shipments(game_state, target)
@@ -678,12 +681,17 @@ class DialogueGeneratorAgent:
                 context_sections.insert(0,
                     "STORY ASSIGNMENT FOR THIS TURN (highest narrative priority):\n"
                     + "Selected event ID: " + str(selected.get("pool_event_id")) + "\n"
-                    + "Tell the player a rumor ABOUT this situation: "
+                    + "Core situation (the subject you must actually tell): "
                     + str(selected.get("pool_template") or selected.get("story_anchor") or "")
-                    + "\nThe central incident must be recognizable in your reply. "
-                    + "Open with the incident itself, then improvise any details, "
-                    + "people, motives and consequences. Do not substitute a "
-                    + "different adventure. This is only a rumor, not a completed game action.")
+                    + "\nWrite a fresh, vivid rumor in your own NPC voice, with "
+                    + "the CORE SITUATION as the main incident. Explicitly describe "
+                    + "what happened or may have happened to the people or place "
+                    + "in that situation. Invent names, locations, motives and "
+                    + "unusual details freely, but those additions must DEVELOP "
+                    + "the core incident, not replace it with another adventure. "
+                    + "For example, a person in danger remains a person in danger, "
+                    + "not merely someone traveling with valuables. "
+                    + "This is an unconfirmed rumor, not a completed game action.")
             else:
                 context_sections.append("Shared public rumors (not completed events):\n" + linked_stories)
         if memories:

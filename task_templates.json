@@ -336,25 +336,10 @@
   ],
   "tavern_action": [
     {
-      "task_id": "validate_location",
+      "task_id": "tavern_preconditions",
       "depends_on": [],
-      "agent": "precondition",
-      "check": "validate_location",
-      "fallback": "safe_precondition_response"
-    },
-    {
-      "task_id": "check_player_resources",
-      "depends_on": [],
-      "agent": "precondition",
-      "check": "check_player_resources",
-      "fallback": "safe_precondition_response"
-    },
-    {
-      "task_id": "check_target_status",
-      "depends_on": [],
-      "agent": "precondition",
-      "check": "check_target_status",
-      "fallback": "safe_precondition_response"
+      "agent": "composite",
+      "template": "tavern_preconditions"
     },
     {
       "task_id": "retrieve_semantic_memory",
@@ -365,9 +350,7 @@
     {
       "task_id": "evaluate_consequences",
       "depends_on": [
-        "validate_location",
-        "check_player_resources",
-        "check_target_status",
+        "tavern_preconditions",
         "retrieve_semantic_memory"
       ],
       "agent": "consequence",

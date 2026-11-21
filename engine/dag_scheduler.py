@@ -1,6 +1,7 @@
 
-from typing import Dict, Any, List, Set, Callable
-from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, Any, List, Set, Callable, Mapping
+import math
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 
 class DAGScheduler:
@@ -85,12 +86,59 @@ class DAGScheduler:
 
         return False
 
+    @staticmethod
+    def _task_cost(task: Dict[str, Any]) -> float:
+        """Estimated relative cost, not measured latency or token usage."""
+        value = task.get("estimated_cost", 1.0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Invalid estimated_cost for task {task.get('task_id')!r}")
+        return float(value)
+
+    @staticmethod
+    def _task_priority(task: Dict[str, Any]) -> float:
+        value = task.get("priority", 0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"Invalid priority for task {task.get('task_id')!r}")
+        return float(value)
+
+    @staticmethod
+    def _task_resources(task: Dict[str, Any]) -> Dict[str, int]:
+        resources = task.get("resources", {})
+        if not isinstance(resources, dict):
+            raise ValueError(f"Invalid resources for task {task.get('task_id')!r}")
+        for name, amount in resources.items():
+            if not isinstance(name, str) or not name or isinstance(amount, bool) or not isinstance(amount, int) or amount < 1:
+                raise ValueError(f"Invalid resource requirement for task {task.get('task_id')!r}: {name!r}")
+        return resources
+
+    def critical_path_scores(self, plan: List[Dict[str, Any]]) -> Dict[str, float]:
+        """Longest estimated remaining path including each task, in DAG order."""
+        self.validate_plan(plan)
+        children: Dict[str, List[str]] = {task["task_id"]: [] for task in plan}
+        for task in plan:
+            for dependency in task.get("depends_on", []):
+                children[dependency].append(task["task_id"])
+        costs = {task["task_id"]: self._task_cost(task) for task in plan}
+        scores: Dict[str, float] = {}
+        def score(task_id: str) -> float:
+            if task_id not in scores:
+                scores[task_id] = costs[task_id] + max(
+                    (score(child) for child in children[task_id]), default=0.0
+                )
+            return scores[task_id]
+        for task in plan:
+            score(task["task_id"])
+        return scores
+
     def build_execution_levels(self, plan: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
         """
         Groups tasks into dependency-based execution levels.
         """
 
-        self.validate_plan(plan)
+        scores = self.critical_path_scores(plan)
+        for task in plan:
+            self._task_priority(task)
+            self._task_resources(task)
 
         remaining_tasks = {
             task["task_id"]: task
@@ -115,6 +163,11 @@ class DAGScheduler:
                     "This usually means there is a dependency problem."
                 )
 
+            # Deterministic order: explicit priority first, then longest
+            # remaining path, then original template order for ties.
+            current_level.sort(key=lambda task: (
+                -self._task_priority(task), -scores[task["task_id"]]
+            ))
             execution_levels.append(current_level)
 
             for task in current_level:
@@ -153,54 +206,202 @@ class DAGScheduler:
         level: List[Dict[str, Any]],
         run_task: Callable[[Dict[str, Any]], Any],
         max_workers: int = 4,
+        resource_limits: Mapping[str, int] | None = None,
     ) -> Dict[str, Any]:
-        """
-        Execute a DAG level.
+        """Run independent, explicitly safe tasks under worker/resource caps.
 
-        Parallel execution is permitted only when every task
-        explicitly declares parallel_safe=True.
-
-        Otherwise tasks execute sequentially to protect shared
-        game state and execution context.
+        Unsafe tasks stay sequential. Resource requirements are explicit;
+        omitted resources consume no named capacity. The result retains the
+        input order regardless of completion order.
         """
-        if max_workers < 1:
+        if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
             raise ValueError("max_workers must be at least 1")
-
+        limits = dict(resource_limits or {})
+        for name, capacity in limits.items():
+            if not isinstance(name, str) or not name or isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+                raise ValueError(f"Invalid capacity for resource {name!r}")
         task_ids = [task["task_id"] for task in level]
-
         if len(task_ids) != len(set(task_ids)):
-            raise ValueError(
-                "Duplicate task_id in execution level"
-            )
-
+            raise ValueError("Duplicate task_id in execution level")
+        for task in level:
+            requirements = self._task_resources(task)
+            for resource, units in requirements.items():
+                if resource not in limits:
+                    raise ValueError(f"No capacity declared for resource {resource!r}")
+                if units > limits[resource]:
+                    raise ValueError(f"Task {task['task_id']!r} exceeds resource capacity {resource!r}")
         if not level:
             return {}
 
-        parallel = (
-            len(level) > 1
-            and max_workers > 1
-            and all(
-                task.get("parallel_safe") is True
-                for task in level
-            )
-        )
+        # A level containing any side effect is kept entirely sequential.
+        # Never assume that a task is read-only just because it has no writes
+        # in the task template: the caller must explicitly declare safety.
+        if max_workers == 1 or not all(task.get("parallel_safe") is True for task in level):
+            return {task["task_id"]: run_task(task) for task in level}
 
-        if not parallel:
-            return {
-                task["task_id"]: run_task(task)
-                for task in level
-            }
+        results: Dict[str, Any] = {}
+        pending = list(level)
+        while pending:
+            used: Dict[str, int] = {}
+            batch: List[Dict[str, Any]] = []
+            deferred: List[Dict[str, Any]] = []
+            for task in pending:
+                needs = self._task_resources(task)
+                fits = len(batch) < max_workers and all(
+                    used.get(resource, 0) + units <= limits[resource]
+                    for resource, units in needs.items()
+                )
+                if fits:
+                    batch.append(task)
+                    for resource, units in needs.items():
+                        used[resource] = used.get(resource, 0) + units
+                else:
+                    deferred.append(task)
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(batch))) as pool:
+                futures = [pool.submit(run_task, task) for task in batch]
+                # Preserve failures rather than silently swallowing them.
+                for task, future in zip(batch, futures):
+                    results[task["task_id"]] = future.result()
+            pending = deferred
+        return {task["task_id"]: results[task["task_id"]] for task in level}
 
-        with ThreadPoolExecutor(
-            max_workers=min(max_workers, len(level))
-        ) as pool:
 
-            futures = [
-                pool.submit(run_task, task)
-                for task in level
-            ]
+    def execute_event_driven(
+        self,
+        plan: List[Dict[str, Any]],
+        run_task: Callable[[Dict[str, Any]], Any],
+        max_workers: int = 4,
+        resource_limits: Mapping[str, int] | None = None,
+        on_event: Callable[[str, str], None] | None = None,
+    ) -> Dict[str, Any]:
+        """Execute a DAG when each task becomes ready, without level barriers.
 
-            return {
-                task["task_id"]: future.result()
-                for task, future in zip(level, futures)
-            }
+        Only tasks explicitly declaring ``parallel_safe=True`` may run in
+        worker threads. A task not marked safe runs on the caller's thread
+        *exclusively* after all running workers finish. This is intentionally
+        conservative for state mutation, CAS, and external actions.
+
+        ``on_event(event, task_id)`` receives start/completion notifications
+        from the coordinating thread (never from workers). It is diagnostic;
+        callbacks should not modify the plan. No task is retried automatically.
+        Any task failure stops new dispatch, drains in-flight tasks, and raises
+        its original exception. Completed side effects are never rolled back.
+        """
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
+        self.validate_plan(plan)
+        limits = dict(resource_limits or {})
+        for name, capacity in limits.items():
+            if not isinstance(name, str) or not name or isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+                raise ValueError(f"Invalid capacity for resource {name!r}")
+        scores = self.critical_path_scores(plan)
+        tasks = {task["task_id"]: task for task in plan}
+        requirements = {}
+        for task_id, task in tasks.items():
+            self._task_priority(task)
+            needs = self._task_resources(task)
+            for resource, units in needs.items():
+                if resource not in limits:
+                    raise ValueError(f"No capacity declared for resource {resource!r}")
+                if units > limits[resource]:
+                    raise ValueError(f"Task {task_id!r} exceeds resource capacity {resource!r}")
+            requirements[task_id] = needs
+
+        order = {task_id: index for index, task_id in enumerate(tasks)}
+        pending = set(tasks)
+        completed: Dict[str, Any] = {}
+        used = {resource: 0 for resource in limits}
+        running = {}
+        first_failure = None
+
+        def ordered_ready():
+            available = [task_id for task_id in pending
+                         if all(dep in completed for dep in tasks[task_id].get("depends_on", []))]
+            return sorted(available, key=lambda task_id: (
+                -self._task_priority(tasks[task_id]), -scores[task_id], order[task_id]
+            ))
+
+        def fits(task_id):
+            return all(used[name] + units <= limits[name]
+                       for name, units in requirements[task_id].items())
+
+        def reserve(task_id, sign):
+            for name, units in requirements[task_id].items():
+                used[name] += sign * units
+
+        def emit(kind, task_id):
+            if on_event is not None:
+                on_event(kind, task_id)
+
+        if not tasks:
+            return {}
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while pending or running:
+                # Process the earliest finished worker; newly released
+                # descendants can enter the ready queue immediately.
+                if running:
+                    done = [future for future in running if future.done()]
+                    if done:
+                        for future in done:
+                            task_id = running.pop(future)
+                            reserve(task_id, -1)
+                            try:
+                                value = future.result()
+                            except BaseException as error:
+                                if first_failure is None:
+                                    first_failure = error
+                                emit("failed", task_id)
+                            else:
+                                completed[task_id] = value
+                                emit("completed", task_id)
+                        if first_failure is not None:
+                            # Do not dispatch any further tasks after failure.
+                            for future in running:
+                                future.cancel()
+                            break
+
+                ready = ordered_ready()
+                launched = False
+                for task_id in ready:
+                    task = tasks[task_id]
+                    if task.get("parallel_safe") is not True:
+                        # Unsafe work never overlaps *any* worker, even if
+                        # its declared resources do not conflict.
+                        if running:
+                            continue
+                        pending.remove(task_id)
+                        emit("started", task_id)
+                        try:
+                            completed[task_id] = run_task(task)
+                        except BaseException as error:
+                            emit("failed", task_id)
+                            first_failure = error
+                            break
+                        emit("completed", task_id)
+                        launched = True
+                        # Re-evaluate readiness after this mutation.
+                        break
+                    if len(running) >= max_workers or not fits(task_id):
+                        continue
+                    pending.remove(task_id)
+                    reserve(task_id, +1)
+                    emit("started", task_id)
+                    running[pool.submit(run_task, task)] = task_id
+                    launched = True
+
+                if first_failure is not None:
+                    for future in running:
+                        future.cancel()
+                    break
+                if launched:
+                    continue
+                if running:
+                    wait(running, return_when=FIRST_COMPLETED)
+                elif pending:
+                    raise RuntimeError("Event-driven scheduler deadlocked on pending tasks")
+
+            # Context manager waits for running workers before returning.
+        if first_failure is not None:
+            raise first_failure
+        return {task_id: completed[task_id] for task_id in tasks}

@@ -242,30 +242,31 @@ class WorldRumorMemory:
         # The model may invent a completely different story. Never record that
         # unrelated narrative under a pool ID merely because it was offered as
         # a seed; doing so corrupts shared NPC knowledge and pool rotation.
-        explicit_subject = pool_subject(reply)
         delivered_ids = {link.get("rumor_id") for link in links if isinstance(link, dict)}
         selected = next((r for r in self.rumors if r.get("rumor_id") in delivered_ids), None)
         if selected is not None and selected.get("pool_event_id"):
             if not selected_pool_alignment(reply, [{"pool_event_id": selected["pool_event_id"]}]):
-                # Unknown semantic equivalence is NOT grounds for throwing away
-                # a fluent LLM answer. But it is not proof of this pool event.
+                # A selected seed that the story did not develop is not a
+                # license to reassign the reply to ANOTHER pool event.
                 print("[WORLD RUMOR] selected_pool_unconfirmed=" +
                       str(selected["pool_event_id"]) +
                       " reason=reply_not_identifiably_about_seed; saving_separate_story")
                 selected = None
-        if selected is not None and explicit_subject and selected.get("pool_event_id") not in (None, explicit_subject):
-            selected = None
-        related = selected or next((r for r in self.rumors
-                                    if (not r.get("pool_event_id") or r.get("pool_event_id") == explicit_subject)
-                                    and self._similarity(reply, r) >= .5), None)
-        if related is None and explicit_subject:
-            related = next((r for r in self.rumors if r.get("pool_event_id") == explicit_subject), None)
+        # A static-pool identity is attached ONLY when the event was selected
+        # before generation and the response can be identified as its story.
+        # Independent prose may match other free-form stories, but cannot
+        # silently claim a different event from the static pool.
+        related = selected
+        if related is None:
+            related = next((r for r in self.rumors
+                            if not r.get("pool_event_id")
+                            and self._similarity(reply, r) >= .5), None)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if related is None:
             next_id = 1 + max((int(re.search(r"(\d+)$", r.get("rumor_id", "")).group(1))
                                for r in self.rumors if re.search(r"\d+$", r.get("rumor_id", ""))), default=0)
-            pool_id = explicit_subject
-            source = "static_pool" if pool_id else "llm_generated"
+            pool_id = None
+            source = "llm_generated"
             related = {
                 "rumor_id": f"rumor_{next_id:04d}", "story": reply[:650],
                 "keywords": sorted(keywords(reply)), "origin_npc": npc,
