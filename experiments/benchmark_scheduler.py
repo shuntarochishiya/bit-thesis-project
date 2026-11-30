@@ -64,7 +64,7 @@ def execute_trial(plan: list[dict[str, Any]], mode: str, workers: int = 4) -> di
     A lock protects event records; it does not serialize the simulated work.
     End timestamps and start timestamps are taken inside the actual workers.
     """
-    if mode not in {"sequential", "event_driven"}:
+    if mode not in {"sequential", "level_parallel", "event_driven"}:
         raise ValueError(f"Unknown mode: {mode}")
     scheduler = DAGScheduler()
     scheduler.validate_plan(plan)
@@ -89,7 +89,17 @@ def execute_trial(plan: list[dict[str, Any]], mode: str, workers: int = 4) -> di
         for level in scheduler.build_execution_levels(plan):
             for task in level:
                 results[task["task_id"]] = run_task(task)
+    elif mode == "level_parallel":
+        # Tasks may run concurrently inside a level, but the next level waits
+        # for every task in the current level (a level-wide synchronization barrier).
+        results = {}
+        for level in scheduler.build_execution_levels(plan):
+            results.update(scheduler.execute_level(
+                level, run_task, max_workers=workers,
+                resource_limits=RESOURCE_LIMITS))
     else:
+        # Event-driven execution releases each descendant as soon as its own
+        # dependencies finish; unrelated branches do not impose a level barrier.
         results = scheduler.execute_event_driven(
             plan, run_task, max_workers=workers, resource_limits=RESOURCE_LIMITS)
     elapsed = time.perf_counter() - start
@@ -155,11 +165,14 @@ def run_benchmark(runs: int, warmups: int, delay_scale: float, workers: int = 4,
         raise ValueError("runs and workers must be >=1; warmups must be >=0")
     names = scenarios or tuple(SCENARIOS)
     rows: list[dict[str, Any]] = []
-    # Alternate ordering every repetition to mitigate time-dependent bias.
+    # Rotate the three modes on every repetition to balance their position
+    # and mitigate time-dependent bias across both warmups and measured runs.
+    mode_order = ("sequential", "level_parallel", "event_driven")
     for scenario in names:
         plan = make_plan(scenario, delay_scale)
         for rep in range(-warmups, runs):
-            modes = ("sequential", "event_driven") if rep % 2 == 0 else ("event_driven", "sequential")
+            offset = rep % len(mode_order)
+            modes = mode_order[offset:] + mode_order[:offset]
             for mode in modes:
                 observed = execute_trial(plan, mode, workers=workers)
                 if not observed["complete"] or any(observed[key] for key in
@@ -174,13 +187,30 @@ def run_benchmark(runs: int, warmups: int, delay_scale: float, workers: int = 4,
     comparisons = []
     for scenario, modes in by_scenario.items():
         sequential = modes["sequential"]["mean_seconds"]
+        level_parallel = modes["level_parallel"]["mean_seconds"]
         event = modes["event_driven"]["mean_seconds"]
-        comparisons.append({"scenario": scenario, "sequential_mean_seconds": sequential,
-                            "event_driven_mean_seconds": event,
-                            "speedup_ratio": sequential / event,
-                            "improvement_percent": 100 * (sequential - event) / sequential})
+        comparisons.append({
+            "scenario": scenario,
+            "sequential_mean_seconds": sequential,
+            "level_parallel_mean_seconds": level_parallel,
+            "event_driven_mean_seconds": event,
+            "level_parallel_speedup_vs_sequential": sequential / level_parallel,
+            "event_driven_speedup_vs_sequential": sequential / event,
+            "event_driven_speedup_vs_level_parallel": level_parallel / event,
+            "level_parallel_improvement_percent_vs_sequential":
+                100 * (sequential - level_parallel) / sequential,
+            "event_driven_improvement_percent_vs_sequential":
+                100 * (sequential - event) / sequential,
+            "event_driven_improvement_percent_vs_level_parallel":
+                100 * (level_parallel - event) / level_parallel,
+            # Backward-compatible aliases: the original comparison was
+            # sequential versus event-driven.
+            "speedup_ratio": sequential / event,
+            "improvement_percent": 100 * (sequential - event) / sequential,
+        })
     report = {
-        "metadata": {"experiment": "synthetic_dag_scheduler_comparison",
+        "metadata": {"experiment": "three_mode_synthetic_dag_scheduler_comparison",
+                     "modes": ["sequential", "level_parallel", "event_driven"],
                      "python": sys.version.split()[0], "platform": platform.platform(),
                      "runs_per_mode": runs, "warmups_per_mode": warmups,
                      "delay_scale": delay_scale, "max_workers": workers,
@@ -213,9 +243,11 @@ def main(argv: list[str] | None = None) -> int:
         writer.writerows(rows)
     json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for comparison in report["comparison"]:
-        print(f"{comparison['scenario']}: sequential={comparison['sequential_mean_seconds']:.4f}s "
-              f"event={comparison['event_driven_mean_seconds']:.4f}s "
-              f"speedup={comparison['speedup_ratio']:.2f}x")
+        print(f"{comparison['scenario']}: "
+              f"sequential={comparison['sequential_mean_seconds']:.4f}s "
+              f"level_parallel={comparison['level_parallel_mean_seconds']:.4f}s "
+              f"event_driven={comparison['event_driven_mean_seconds']:.4f}s "
+              f"event_vs_level={comparison['event_driven_speedup_vs_level_parallel']:.2f}x")
     print(f"Saved {csv_path} and {json_path}")
     return 0
 
