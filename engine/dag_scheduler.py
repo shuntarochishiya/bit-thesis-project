@@ -1,7 +1,92 @@
 
+from dataclasses import dataclass
 from typing import Dict, Any, List, Set, Callable, Mapping
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+
+
+@dataclass
+class ReadonlyBatchResult:
+    results: Dict[str, Any]
+    events: List[Dict[str, Any]]
+    peak_running: int
+    elapsed_seconds: float
+
+
+def evaluate_readonly_batch(
+    scheduler: "DAGScheduler",
+    level: List[Dict[str, Any]],
+    compute: Callable[[Dict[str, Any]], Any],
+    max_workers: int = 4,
+    resource_limits: Mapping[str, int] | None = None,
+) -> ReadonlyBatchResult:
+    """Run an already-ready set of read-only tasks with event-driven dispatch.
+
+    The caller supplies tasks from one DAG-ready batch. Their dependencies
+    have already been satisfied, so the adapter removes those external
+    dependency IDs from the temporary plan and marks only these explicitly
+    read-only tasks as parallel-safe. The original task dictionaries are not
+    modified. Results are returned by task ID; the caller commits them in its
+    own deterministic order.
+    """
+    if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
+        raise ValueError("max_workers must be at least 1")
+
+    prepared: List[Dict[str, Any]] = []
+    for task in level:
+        task_copy = dict(task)
+        agent = task_copy.get("agent")
+        if agent == "precondition":
+            resource = "precondition"
+        elif agent == "semantic_memory":
+            resource = "semantic_memory"
+        else:
+            raise ValueError(
+                f"Unsupported agent in read-only batch: {agent!r}"
+            )
+
+        task_copy["depends_on"] = []
+        task_copy["parallel_safe"] = True
+        task_copy["resources"] = {resource: 1}
+        prepared.append(task_copy)
+
+    limits = dict(resource_limits or {
+        "precondition": max_workers,
+        "semantic_memory": 1,
+    })
+
+    events: List[Dict[str, Any]] = []
+    started_at = time.perf_counter()
+    active = 0
+    peak_running = 0
+
+    def record_event(kind: str, task_id: str) -> None:
+        nonlocal active, peak_running
+        if kind == "started":
+            active += 1
+            peak_running = max(peak_running, active)
+        elif kind in {"completed", "failed"}:
+            active = max(0, active - 1)
+        events.append({
+            "event": kind,
+            "task_id": task_id,
+            "offset_seconds": time.perf_counter() - started_at,
+        })
+
+    results = scheduler.execute_event_driven(
+        plan=prepared,
+        run_task=compute,
+        max_workers=max_workers,
+        resource_limits=limits,
+        on_event=record_event,
+    )
+    return ReadonlyBatchResult(
+        results=results,
+        events=events,
+        peak_running=peak_running,
+        elapsed_seconds=time.perf_counter() - started_at,
+    )
 
 
 class DAGScheduler:

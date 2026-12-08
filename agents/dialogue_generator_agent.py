@@ -115,15 +115,21 @@ class DialogueGeneratorAgent:
         if not isinstance(dialogue_context, dict):
             dialogue_context = {}
 
+        target = str(dialogue_context.get("target", ""))
+        player_input = str(dialogue_context.get("player_input", ""))
+        history = dialogue_context.get("conversation_history", [])
+
+        relevant_memories, memory_diagnostics = self._collect_prompt_memory_context(
+            dialogue_context=dialogue_context,
+            player_input=player_input,
+            target=target,
+        )
         prompt = self._build_prompt(
             dialogue_result=dialogue_result,
             data=data,
             dialogue_context=dialogue_context,
-            game_state=game_state
-        )
-
-        relevant_memories = self._collect_relevant_memories(
-            dialogue_context
+            game_state=game_state,
+            relevant_memories=relevant_memories,
         )
 
         has_personal_beliefs = bool(
@@ -158,15 +164,12 @@ class DialogueGeneratorAgent:
                     "valid": True,
                     "reason": "Unverified past sale handled without LLM generation.",
                 },
+                memory_diagnostics=memory_diagnostics,
             )
 
         # LLM-first: news, stock questions, and contextual follow-ups all reach
         # Ollama. Grounding facts are supplied in the prompt and checked again
         # after generation. Only errors/unsafe output use deterministic text.
-        target = str(dialogue_context.get("target", ""))
-        player_input = str(dialogue_context.get("player_input", ""))
-        history = dialogue_context.get("conversation_history", [])
-
         start_time = time.perf_counter()
 
         try:
@@ -285,7 +288,8 @@ class DialogueGeneratorAgent:
                 generation_time=generation_time,
                 prompt=prompt,
                 relevant_memories=relevant_memories,
-                validation=validation
+                validation=validation,
+                memory_diagnostics=memory_diagnostics,
             )
 
         except Exception as error:
@@ -317,7 +321,8 @@ class DialogueGeneratorAgent:
                     "valid": False,
                     "reason": str(error)
                 },
-                generation_error=str(error)
+                generation_error=str(error),
+                memory_diagnostics=memory_diagnostics,
             )
 
     @staticmethod
@@ -393,7 +398,8 @@ class DialogueGeneratorAgent:
         dialogue_result: Dict[str, Any],
         data: Dict[str, Any],
         dialogue_context: Dict[str, Any],
-        game_state: Dict[str, Any]
+        game_state: Dict[str, Any],
+        relevant_memories: Optional[List[str]] = None,
     ) -> str:
         target = str(
             dialogue_context.get(
@@ -504,28 +510,13 @@ class DialogueGeneratorAgent:
             )
         )
 
-        memories = self._collect_relevant_memories(
-            dialogue_context
+        memories = (
+            list(relevant_memories)
+            if relevant_memories is not None
+            else self._collect_relevant_memories(
+                dialogue_context, player_input=player_input, target=target
+            )
         )
-
-        # Service receipts belong to mechanical memory, not NPC speech.
-        # At a bare greeting, suppress old service records completely.
-        if re.fullmatch(r"(?:hello|hi|hey|greetings|good day|hello there)[!. ]*", player_input, re.I):
-            memories = [m for m in memories if "past service" not in m.lower()]
-
-        # A semantic hit containing an old, incorrect merchant answer is not
-        # authoritative stock evidence. Avoid letting repeated delivery-news
-        # responses dominate prompts about the *current* assortment.
-        if information_request_kind(player_input, target) == "stock_overview":
-            memories = [m for m in memories if not self._stale_stock_answer(m)]
-        # A canonical rumor link is the authoritative narrative anchor for this
-        # turn. Old semantic hits are often similar but unrelated generated tales;
-        # including them competes with the chosen topic and adds prompt latency.
-        # Keep the working conversation and explicit cross-session recollections.
-        if dialogue_context.get("world_rumors") and not creative_followup_anchor(
-            player_input, dialogue_context.get("conversation_history", [])
-        ):
-            memories = []
         memory_text = self._format_memories(memories)
 
         semantic_beliefs = dialogue_context.get(
@@ -958,53 +949,124 @@ NPC:""".strip()
     # Memory
     # =========================================================
 
+    def _collect_prompt_memory_context(
+        self,
+        dialogue_context: Dict[str, Any],
+        player_input: str = "",
+        target: str = "",
+    ) -> tuple[List[str], Dict[str, int]]:
+        """Select exactly the memories that will be inserted into the prompt.
+
+        Chroma event strings and NPC-owned episodic memories are kept as
+        separate sources. Prefer DialogueAgent's ranked personal subset over
+        the unfiltered archive, and reserve one personal slot when both
+        sources are available so semantic hits cannot silently crowd it out.
+        """
+        semantic_raw = dialogue_context.get("semantic_memories", [])
+        if not isinstance(semantic_raw, list):
+            semantic_raw = []
+        personal_key = (
+            "relevant_personal_memories"
+            if "relevant_personal_memories" in dialogue_context
+            else "personal_memories"
+        )
+        personal_raw = dialogue_context.get(personal_key, [])
+        if not isinstance(personal_raw, list):
+            personal_raw = []
+
+        semantic_items: List[str] = []
+        for memory in semantic_raw:
+            # Chroma currently returns formatted event strings. Structured
+            # dicts in this mixed list are NPC episodic records and are handled
+            # through the explicitly ranked personal-memory channel below.
+            if not isinstance(memory, str):
+                continue
+            formatted = self._format_memory_item(memory)
+            if formatted:
+                semantic_items.append(formatted)
+
+        personal_items: List[str] = []
+        for memory in personal_raw:
+            formatted = self._format_memory_item(memory)
+            if not formatted:
+                continue
+            if isinstance(memory, dict):
+                source = str(memory.get("source", "experienced")).strip().lower()
+                try:
+                    confidence = max(0.0, min(1.0, float(memory.get("confidence", 1.0))))
+                except (TypeError, ValueError):
+                    confidence = 1.0
+                formatted = (
+                    f"[NPC personal memory; source={source}; "
+                    f"confidence={confidence:.2f}] {formatted}"
+                )
+            personal_items.append(formatted)
+
+        # Service receipts belong to mechanical memory, not NPC speech.
+        if re.fullmatch(r"(?:hello|hi|hey|greetings|good day|hello there)[!. ]*", player_input, re.I):
+            semantic_items = [m for m in semantic_items if "past service" not in m.lower()]
+            personal_items = [m for m in personal_items if "past service" not in m.lower()]
+
+        # Old delivery answers are not authoritative current-stock evidence.
+        if information_request_kind(player_input, target) == "stock_overview":
+            semantic_items = [m for m in semantic_items if not self._stale_stock_answer(m)]
+            personal_items = [m for m in personal_items if not self._stale_stock_answer(m)]
+
+        # A selected public rumor is the narrative anchor for a new rumor turn.
+        # Historical memories remain available for explicit story follow-ups.
+        if dialogue_context.get("world_rumors") and not creative_followup_anchor(
+            player_input, dialogue_context.get("conversation_history", [])
+        ):
+            semantic_items = []
+            personal_items = []
+
+        def unique(items: List[str]) -> List[str]:
+            result: List[str] = []
+            seen = set()
+            for item in items:
+                normalized = item.strip().lower()
+                if normalized and normalized not in seen:
+                    seen.add(normalized)
+                    result.append(item.strip())
+            return result
+
+        semantic_items = unique(semantic_items)
+        personal_items = unique(personal_items)
+        budget = max(1, int(self.max_memory_items))
+
+        if semantic_items and personal_items and budget >= 2:
+            # Reserve one slot for NPC-specific experience, then use remaining
+            # capacity for vector-retrieved events. Fill unused slots afterward.
+            selected = personal_items[:1] + semantic_items[:budget - 1]
+            if len(selected) < budget:
+                selected.extend(personal_items[1:1 + budget - len(selected)])
+            if len(selected) < budget:
+                selected.extend(semantic_items[budget - 1:budget - 1 + budget - len(selected)])
+        elif personal_items:
+            selected = (personal_items + semantic_items)[:budget]
+        else:
+            selected = semantic_items[:budget]
+
+        selected = unique(selected)[:budget]
+        selected_set = {item.strip().lower() for item in selected}
+        diagnostics = {
+            "semantic": sum(1 for item in semantic_items if item.strip().lower() in selected_set),
+            "personal": sum(1 for item in personal_items if item.strip().lower() in selected_set),
+            "total": len(selected),
+        }
+        return selected, diagnostics
+
     def _collect_relevant_memories(
         self,
-        dialogue_context: Dict[str, Any]
+        dialogue_context: Dict[str, Any],
+        player_input: str = "",
+        target: str = "",
     ) -> List[str]:
-        collected: List[str] = []
-
-        semantic_memories = dialogue_context.get(
-            "semantic_memories",
-            []
+        """Backward-compatible list-only wrapper for prompt memory selection."""
+        selected, _ = self._collect_prompt_memory_context(
+            dialogue_context, player_input=player_input, target=target
         )
-
-        personal_memories = dialogue_context.get(
-            "personal_memories",
-            []
-        )
-
-        for memory in semantic_memories:
-            formatted = self._format_memory_item(memory)
-
-            if formatted:
-                collected.append(formatted)
-
-        for memory in personal_memories:
-            formatted = self._format_memory_item(memory)
-
-            if formatted:
-                collected.append(formatted)
-
-        unique_memories: List[str] = []
-        seen = set()
-
-        for memory in collected:
-            normalized = memory.strip().lower()
-
-            if not normalized:
-                continue
-
-            if normalized in seen:
-                continue
-
-            seen.add(normalized)
-            unique_memories.append(memory.strip())
-
-            if len(unique_memories) >= self.max_memory_items:
-                break
-
-        return unique_memories
+        return selected
 
     @staticmethod
     def _format_semantic_beliefs(
@@ -1480,7 +1542,8 @@ NPC:""".strip()
         prompt: str,
         relevant_memories: List[str],
         validation: Dict[str, Any],
-        generation_error: Optional[str] = None
+        generation_error: Optional[str] = None,
+        memory_diagnostics: Optional[Dict[str, int]] = None,
     ) -> Dict[str, Any]:
         original_data = dialogue_result.get(
             "data",
@@ -1506,9 +1569,10 @@ NPC:""".strip()
                 else None
             ),
             "generation_time_seconds": generation_time,
-            "retrieved_memory_count": len(
-                relevant_memories
-            ),
+            "retrieved_memory_count": len(relevant_memories),
+            "memory_context_sources": dict(memory_diagnostics or {
+                "semantic": 0, "personal": 0, "total": len(relevant_memories)
+            }),
             "dialogue_validation": validation
         })
 

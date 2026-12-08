@@ -277,9 +277,13 @@ class SemanticMemorySystem:
             return formatted_results
 
         except Exception as error:
-            print(f"[SEMANTIC MEMORY ERROR] {error}")
-            # Failed retrieval must not be mistaken for a factual memory.
-            return []
+            print(
+                "[SEMANTIC MEMORY ERROR] "
+                f"{type(error).__name__}: {error}"
+            )
+            # A backend failure is not an empty search result. Re-raise so the
+            # ExecutionEngine can apply its retry policy and the DAG fallback.
+            raise
 
 
     def rebuild_from_persistent_memory(self, events: List[Dict[str, Any]]):

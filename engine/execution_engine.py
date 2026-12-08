@@ -1,6 +1,7 @@
 from engine.transaction_memory_outcome import annotate_service_memory
 from engine.atomic_tavern_transaction import commit_tavern_action
 from typing import Dict, Any, List, Callable
+from uuid import uuid4
 import copy
 import time
 
@@ -11,9 +12,7 @@ from memory.world_rumor_memory import WorldRumorMemory
 from memory.semantic_memory import SemanticMemorySystem
 from engine.execution_logger import ExecutionLogger
 from engine.fallback_manager import FallbackManager
-from engine.dag_scheduler import DAGScheduler
-from engine.event_readonly_batch import evaluate_readonly_batch
-from engine.event_precondition_batch import evaluate_precondition_batch
+from engine.dag_scheduler import DAGScheduler, evaluate_readonly_batch
 from engine.unified_dag_dispatcher import UnifiedDAGDispatcher
 from engine.tool_runtime import ToolRuntime, PRECONDITION_SPEC
 
@@ -122,10 +121,15 @@ class ExecutionEngine:
                     confidence=float(event.get("confidence", 1.0)),
                     event_id=event_id,
                 )
+                # Keep the legacy GameState hostility flag aligned with the
+                # richer NPC state before acknowledging the durable event.
+                # If synchronization fails, leave the event queued for retry.
+                if not self._sync_npc_hostility_to_game_state(event["npc_id"]):
+                    continue
             except Exception as npc_error:
                 print(
                     "[NPC SECONDARY UPDATE FAILED] "
-                    f"tavern purchase committed; target={event['npc_id']}; "
+                    f"event remains queued; target={event['npc_id']}; "
                     f"event={event['event_type']}; "
                     f"error={type(npc_error).__name__}: {npc_error}"
                 )
@@ -149,6 +153,98 @@ class ExecutionEngine:
                     delivered += 1
                     break
         return delivered
+
+    def _sync_npc_hostility_to_game_state(self, npc_id: str, retries: int = 3) -> bool:
+        """Synchronize the legacy hostility flag from NPCStateManager.
+
+        ``trust`` and ``relationship_with_*`` are retained as separate scores:
+        NPC profiles may intentionally initialize them differently, so this
+        method does not force numeric equality.
+        """
+        if self.npc_state_manager is None or not npc_id:
+            return False
+
+        try:
+            initial_npc_state = self.npc_state_manager.get_state(npc_id)
+        except (KeyError, ValueError):
+            return False
+
+        canonical_id = str(initial_npc_state.get("npc_id", npc_id)).strip().lower()
+        game_field = f"{canonical_id}_hostile"
+        if canonical_id not in {"merchant", "bartender"}:
+            return True
+
+        for _ in range(max(1, int(retries))):
+            try:
+                npc_state = self.npc_state_manager.get_state(canonical_id)
+            except (KeyError, ValueError):
+                return False
+            desired_hostility = bool(npc_state.get("hostile", False))
+            current, version = self.game_state_manager.get_state_with_version()
+            if game_field not in current:
+                return True
+            if bool(current.get(game_field, False)) == desired_hostility:
+                return True
+            accepted = self.game_state_manager.update_state(
+                {game_field: desired_hostility},
+                source="ExecutionEngine",
+                reason=f"Synchronize {canonical_id} hostility from NPCStateManager",
+                expected_version=version,
+            )
+            if accepted:
+                return True
+        return False
+
+    def _queue_npc_relationship_event(
+        self,
+        npc_id: str,
+        event_type: str,
+        related_entity: str = "player",
+        source: str = "experienced",
+        confidence: float = 1.0,
+        event_id: str | None = None,
+    ) -> bool:
+        """Durably queue and reconcile a direct NPC relationship event.
+
+        The queue is written before the NPC update. NPCStateManager's event ID
+        makes delivery idempotent, so a restart can safely resume an event
+        committed on only one side of the state boundary.
+        """
+        if self.npc_state_manager is None:
+            return False
+
+        event = {
+            "id": str(event_id or f"npc_rel_{uuid4().hex}"),
+            "npc_id": npc_id,
+            "event_type": event_type,
+            "related_entity": related_entity,
+            "source": source,
+            "confidence": float(confidence),
+        }
+
+        for _ in range(3):
+            current, version = self.game_state_manager.get_state_with_version()
+            pending = list(current.get("pending_npc_events", []))
+            if not any(item.get("id") == event["id"] for item in pending):
+                pending.append(event)
+            accepted = self.game_state_manager.update_state(
+                {"pending_npc_events": pending},
+                source="ExecutionEngine",
+                reason=f"Queue NPC relationship event: {event_type}",
+                expected_version=version,
+            )
+            if accepted:
+                break
+        else:
+            print(
+                "[NPC RELATIONSHIP EVENT QUEUE FAILED] "
+                f"target={npc_id}; event={event_type}"
+            )
+            return False
+
+        self.reconcile_pending_npc_events()
+        remaining = self.game_state_manager.get_state().get("pending_npc_events", [])
+        return not any(item.get("id") == event["id"] for item in remaining)
 
     def apply_state_updates(
         self,
@@ -968,6 +1064,21 @@ class ExecutionEngine:
                                     expected_version=state_version,
                                 )
 
+                            # ConsequenceAgent may update NPCStateManager directly
+                            # while evaluating social context. Mirror the legacy
+                            # GameState hostility flag after those NPC updates so
+                            # both state views agree before later DAG tasks read it.
+                            if (
+                                self.npc_state_manager is not None
+                                and str(target or "").strip().lower()
+                                in {"merchant", "bartender"}
+                            ):
+                                if not self._sync_npc_hostility_to_game_state(target):
+                                    print(
+                                        "[NPC STATE SYNC PENDING] "
+                                        f"target={target}; source=ConsequenceAgent"
+                                    )
+
                             if not consequence_result.get("allow_action", True):
                                 execution_context["action_blocked"] = True
                                 execution_result = consequence_result.get(
@@ -1068,9 +1179,10 @@ class ExecutionEngine:
                                 and self.npc_state_manager is not None
                                 and not combat_context.get("npc_attack_memory_recorded", False)
                             ):
-                                self.npc_state_manager.apply_relationship_event(
+                                self._queue_npc_relationship_event(
                                     npc_id=target,
                                     event_type="attacked",
+                                    event_id=f"turn_{snapshot_id}_{target}_attacked",
                                     related_entity="player",
                                     source="experienced",
                                     confidence=1.0,
@@ -1176,9 +1288,10 @@ class ExecutionEngine:
                                 and self.npc_state_manager is not None
                                 and target
                             ):
-                                self.npc_state_manager.apply_relationship_event(
+                                self._queue_npc_relationship_event(
                                     npc_id=target,
                                     event_type=relationship_event,
+                                    event_id=f"turn_{snapshot_id}_{target}_{relationship_event}",
                                     related_entity=result_data.get(
                                         "related_entity",
                                         "player",
@@ -1298,9 +1411,10 @@ class ExecutionEngine:
                                 and target
                                 and self._is_npc_apology(player_input)
                             ):
-                                self.npc_state_manager.apply_relationship_event(
+                                self._queue_npc_relationship_event(
                                     npc_id=target,
                                     event_type="apologized",
+                                    event_id=f"turn_{snapshot_id}_{target}_apologized",
                                     related_entity="player",
                                     source="experienced",
                                     confidence=1.0,
@@ -1385,9 +1499,10 @@ class ExecutionEngine:
                             and target
                             and self._is_npc_apology(player_input)
                         ):
-                            self.npc_state_manager.apply_relationship_event(
+                            self._queue_npc_relationship_event(
                                 npc_id=target,
                                 event_type="apologized",
+                                event_id=f"turn_{snapshot_id}_{target}_apologized",
                                 related_entity="player",
                                 source="experienced",
                                 confidence=1.0,
