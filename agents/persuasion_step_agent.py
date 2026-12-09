@@ -255,13 +255,24 @@ class PersuasionStepAgent:
                 "world_mood": "hopeful"
             }
 
-            if "discount" in text or "cheaper" in text or "price" in text:
+            # Explicitly requesting a free item takes precedence over a
+            # simultaneous request for a lower price.
+            if "free" in text:
+                updates["relationship_with_merchant"] = max(
+                    game_state.get("relationship_with_merchant", 50) - 5, 0
+                )
+                message = (
+                    f"The persuasion partially succeeds. The merchant does not give the item for free, "
+                    f"but becomes willing to negotiate. Chance was {persuasion_chance}%, roll was {roll}."
+                )
+
+            elif "discount" in text or "cheaper" in text or "price" in text:
                 message = (
                     f"The persuasion succeeds. The merchant agrees to offer a better price. "
                     f"Chance was {persuasion_chance}%, roll was {roll}."
                 )
 
-            elif "free" in text or "give me" in text or "artifact" in text:
+            elif "give me" in text or "artifact" in text:
                 updates["relationship_with_merchant"] = max(
                     game_state.get("relationship_with_merchant", 50) - 5,
                     0

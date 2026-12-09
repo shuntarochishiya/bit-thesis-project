@@ -393,6 +393,56 @@ class DialogueGeneratorAgent:
     # Prompt construction
     # =========================================================
 
+    @staticmethod
+    def _is_memory_recall_question(player_input: str) -> bool:
+        """Recognize questions that ask the NPC to recall an earlier statement.
+
+        These requests must be answered from the conversation record, not by
+        extending the story with newly generated details.
+        """
+        text = str(player_input or "").strip().lower()
+        patterns = (
+            r"\bwho\s+(?:was|were)\s+i\s+(?:looking for|asking about|talking about)\b",
+            r"\bwhere\s+(?:was|were)\s+(?:he|she|they|the\s+[\w'-]+)\s+(?:last\s+)?(?:seen|spotted|reported)\b",
+            r"\bwhat\s+did\s+i\s+(?:tell|say|mention|ask)\s+you\b",
+            r"\bwhat\s+did\s+you\s+tell\s+me\b",
+            r"\bwhat\s+(?:was|were)\s+(?:the\s+)?(?:rumou?r|story|report|lead)\b",
+            r"\bwhere\s+did\s+i\s+say\b",
+            r"\bremind\s+me\b",
+            r"\bwhat\s+do\s+you\s+remember\s+about\b",
+            r"\bwhat\s+(?:was|were)\s+(?:the\s+)?(?:name|place|location|last\s+known\s+whereabouts)\b",
+        )
+        return any(re.search(pattern, text, re.I) for pattern in patterns)
+
+    @staticmethod
+    def _format_provenance_guidance(
+        recall_question: bool,
+        creative_rumor_request: bool,
+    ) -> str:
+        """Explain how each supplied context source may be used as evidence."""
+        lines = [
+            "Evidence provenance is mandatory:",
+            "- Verified world state and completed public events are facts only when explicitly listed in their dedicated sections.",
+            "- Player statements are PLAYER-REPORTED leads, not independent confirmation; attribute them to the player or to the report they mentioned.",
+            "- Earlier NPC dialogue records what you previously said, not proof that those claims were true. Never promote your own generated details into confirmed facts.",
+            "- NPC personal memories carry source/confidence: experienced or witnessed means direct observation; heard means hearsay; inferred means a hypothesis. Preserve that distinction and uncertainty.",
+            "- Semantic interaction summaries and personal beliefs provide context, not independent proof of world events.",
+            "- Preserve rumor status. Unconfirmed or shared rumors must remain clearly presented as rumors, not verified events.",
+        ]
+        if recall_question:
+            lines.append(
+                "MEMORY-RECALL MODE: answer only what the player previously stated or what verified records explicitly establish. If the source is the player's report, say so. Do not add times, motives, missions, sightings, companions, routes, or other details absent from the source. If something is unknown, say you do not know."
+            )
+        elif creative_rumor_request:
+            lines.append(
+                "CREATIVE RUMOR MODE: inventing story details is allowed, but present the invented material as hearsay or an unconfirmed rumor; do not claim firsthand knowledge or change mechanical state."
+            )
+        else:
+            lines.append(
+                "FACTUAL-LEAD MODE: when discussing a named person, quest, report, sighting, or location, do not invent concrete circumstances. You may offer a clearly labelled possibility, but distinguish it from what is actually known."
+            )
+        return "\n".join(lines)
+
     def _build_prompt(
         self,
         dialogue_result: Dict[str, Any],
@@ -553,10 +603,24 @@ class DialogueGeneratorAgent:
             self._format_conversation_history(older_dialogue)
             if older_dialogue else ""
         )
+        # A recall question is not an invitation to embellish the previous
+        # story. It must take priority over creative follow-up handling.
+        recall_question = self._is_memory_recall_question(player_input)
+
         # A tavern purchase is a side action, not a new dialogue topic. Give
         # Qwen the earlier news turn explicitly when the player resumes it.
-        news_anchor = creative_followup_anchor(player_input, conversation_history)
-        if news_anchor:
+        news_anchor = (
+            None if recall_question
+            else creative_followup_anchor(player_input, conversation_history)
+        )
+        if recall_question:
+            followup_guidance = (
+                "The player is asking you to recall information from the earlier conversation. "
+                "Answer only from the player's recorded statements and explicitly verified records. "
+                "Attribute player-reported leads to the player/report; your previous dialogue is not "
+                "independent evidence. Do not embellish the answer with new plot details."
+            )
+        elif news_anchor:
             anchor_reply = str(news_anchor.get("npc") or "")[:350]
             followup_guidance = (
                 "This is a follow-up to an EARLIER NPC story or report, even "
@@ -595,7 +659,7 @@ class DialogueGeneratorAgent:
         # Even a stock/news request must pass through Ollama.
         fact_guidance = ""
         request_kind = information_request_kind(player_input, target)
-        if request_kind == "world_news":
+        if request_kind == "world_news" and not recall_question:
             fact_guidance = (
                 "The player is asking for news: tell a vivid, specific rumor "
                 "in your own character voice. Lead with what supposedly happened, "
@@ -627,7 +691,7 @@ class DialogueGeneratorAgent:
                    "inventory can be transferred by a purchase action. ")
                 + "Respond to their latest request rather than repeating your previous answer."
             )
-        elif is_news_followup(player_input, conversation_history):
+        elif not recall_question and is_news_followup(player_input, conversation_history):
             fact_guidance = (
                 "The player is following up on an EARLIER NPC report or rumor. "
                 "Begin by developing the previous story rather than switching "
@@ -666,7 +730,7 @@ class DialogueGeneratorAgent:
         if linked_stories:
             selected = next((link for link in story_links if isinstance(link, dict)
                              and link.get("pool_event_id")), None)
-            if selected:
+            if selected and not recall_question:
                 # The chosen event is the central plot of THIS answer, not
                 # merely an optional example among remembered conversations.
                 context_sections.insert(0,
@@ -684,7 +748,19 @@ class DialogueGeneratorAgent:
                     + "not merely someone traveling with valuables. "
                     + "This is an unconfirmed rumor, not a completed game action.")
             else:
-                context_sections.append("Shared public rumors (not completed events):\n" + linked_stories)
+                context_sections.append(
+                    ("Rumor context for recall (preserve its recorded status):\n" if recall_question
+                     else "Shared public rumors (not completed events):\n") + linked_stories
+                )
+        creative_rumor_request = (
+            request_kind == "world_news" or bool(linked_stories)
+        ) and not recall_question
+        context_sections.append(
+            self._format_provenance_guidance(
+                recall_question=recall_question,
+                creative_rumor_request=creative_rumor_request,
+            )
+        )
         if memories:
             context_sections.append("Relevant past interactions:\n" + memory_text)
         if semantic_beliefs:
@@ -693,12 +769,13 @@ class DialogueGeneratorAgent:
             context_sections.append("Current request guidance: " + fact_guidance)
 
         # Explicitly selected rumor outranks unrelated historical dialogue.
+        # A recall question takes priority and must not trigger free invention.
         rumor_rule = (
             "Selected rumor ID and subject are the anchor. Keep the SAME subject; "
             "invent details freely, but don't switch to another event. "
             "Different NPCs may know the same topic independently. "
             "For shared_rumor, retell in YOUR voice rather than copying another NPC."
-            if linked_stories else ""
+            if linked_stories and not recall_question else ""
         )
         context_block = "\n".join(context_sections)
         rumor_rule_line = "- " + rumor_rule if rumor_rule else ""
@@ -713,7 +790,7 @@ Rules:
 - Usually 1-3 lively sentences; tell more when asked. Keep established story details consistent.
 - When following up, continue the last substantive story, even after a service transaction.
 {rumor_rule_line}
-- You can creatively invent goods, rumors, characters, locations and lore; speech never changes mechanical state.
+- Creative invention is welcome for explicit rumor/story requests and selected rumor seeds; frame invented details as unconfirmed hearsay. For factual questions about named people, quests, reports, sightings, locations or prior player statements, do not invent concrete details; offer clearly labelled speculation only. Speech never changes mechanical state.
 - Do not claim money, inventory, quests, health, or completed events changed unless given a real action result.
 - Past service receipts are NOT NPC dialogue or new purchases; never repeat transaction messages.
 - No speaker labels, narration, system explanations or technical disclaimers.
@@ -1170,12 +1247,16 @@ NPC:""".strip()
             npc_text = str(turn.get("npc") or "").strip()
 
             if player_text:
-                lines.append(f"Player: {player_text[:180]}")
+                lines.append(
+                    f"Player-reported (not independently verified): {player_text[:180]}"
+                )
             if str(turn.get("intent") or "") == "tavern_action":
                 # Never feed the verbatim transaction receipt back to the LLM.
                 lines.append(f"Past service action (already completed): {player_text[:100]}")
             elif npc_text:
-                lines.append(f"NPC: {npc_text[:260]}")
+                lines.append(
+                    f"NPC previously said (not verified world fact): {npc_text[:260]}"
+                )
 
         if not lines:
             return "- No previous turns with this NPC in the current conversation."
