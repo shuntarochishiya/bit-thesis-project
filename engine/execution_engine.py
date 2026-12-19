@@ -16,6 +16,9 @@ from engine.fallback_manager import FallbackManager
 from engine.dag_scheduler import DAGScheduler, evaluate_readonly_batch
 from engine.unified_dag_dispatcher import UnifiedDAGDispatcher
 from engine.tool_runtime import ToolRuntime, PRECONDITION_SPEC
+from engine.typed_tool_runtime import TypedToolRuntime
+from engine.task_conditions import skipped_result
+from engine.high_level_tool_runtime import HighLevelToolRuntime
 
 from agents.combat_agent import CombatAgent
 from agents.persuasion_agent import PersuasionAgent
@@ -81,6 +84,8 @@ class ExecutionEngine:
         self.consequence_agent = consequence_agent
         self.precondition_agent = precondition_agent
         self.tool_runtime = ToolRuntime()
+        self.typed_tool_runtime = TypedToolRuntime()
+        self.high_level_tool_runtime = HighLevelToolRuntime()
 
         self.tavern_agent = tavern_agent
         self.event_agent = event_agent
@@ -457,7 +462,7 @@ class ExecutionEngine:
         _, social_state_version = self.game_state_manager.get_state_with_version()
 
         with self._profile_social_response_stage("dialogue_decision"):
-            dialogue_decision = self.dialogue_agent.execute(
+            dialogue_decision = self.high_level_tool_runtime.call("dialogue.execute", self.dialogue_agent.execute,
                 game_state=self.game_state_manager.get_state(),
                 target=target,
                 player_input=player_input,
@@ -481,7 +486,7 @@ class ExecutionEngine:
                 dialogue_context["social_action_outcome"] = outcome_note
 
         with self._profile_social_response_stage("dialogue_generation"):
-            generated_result = self.dialogue_generator_agent.execute(
+            generated_result = self.high_level_tool_runtime.call("dialogue_generator.execute", self.dialogue_generator_agent.execute,
                 dialogue_result=dialogue_decision,
                 game_state=self.game_state_manager.get_state(),
             )
@@ -491,7 +496,7 @@ class ExecutionEngine:
             self.execution_logger.add_ollama_calls(generated_data.get("ollama_calls", []))
 
         with self._profile_social_response_stage("dialogue_validation"):
-            validated_result = self.dialogue_validator_agent.validate(
+            validated_result = self.high_level_tool_runtime.call("dialogue_validator.validate", self.dialogue_validator_agent.validate,
                 generated_result=generated_result,
                 dialogue_decision=dialogue_decision,
                 game_state=self.game_state_manager.get_state(),
@@ -953,7 +958,7 @@ class ExecutionEngine:
                     if agent_type == "validation":
                         # Validate the action contract before any gameplay effects.
                         # Target availability and resources belong to PreconditionAgent.
-                        validation_result = ActionValidationAgent().execute(
+                        validation_result = self.high_level_tool_runtime.call("validation.execute", ActionValidationAgent().execute,
                             player_input=player_input,
                             intent=intent,
                             target=target,
@@ -1064,7 +1069,7 @@ class ExecutionEngine:
                             print("[CONSEQUENCE DEBUG] merchant_health:", current_state.get("merchant_health"))
                             print("[CONSEQUENCE DEBUG] relevant_memory:", execution_context["semantic_memory_results"])
 
-                            consequence_result = self.consequence_agent.evaluate(
+                            consequence_result = self.high_level_tool_runtime.call("consequence.evaluate", self.consequence_agent.evaluate,
                                 player_input=player_input,
                                 intent=intent,
                                 target=target,
@@ -1125,18 +1130,29 @@ class ExecutionEngine:
                         combat_context = execution_context["combat_context"]
 
                         if step_name == "calculate_hit":
-                            result = self.combat_step_agent.calculate_hit(
+                            result = self.typed_tool_runtime.call("combat_step.calculate_hit", self.combat_step_agent.calculate_hit,
                                 action_blocked=execution_context["action_blocked"]
                             )
 
                         elif step_name == "calculate_damage":
-                            result = self.combat_step_agent.calculate_damage(
-                                hit=combat_context["hit"],
-                                action_blocked=execution_context["action_blocked"]
+                            result = skipped_result(
+                                task, completed_tasks, execution_context["action_blocked"]
                             )
+                            if result is None:
+                                result = self.typed_tool_runtime.call(
+                                    "combat_step.calculate_damage", self.combat_step_agent.calculate_damage,
+                                    hit=combat_context["hit"],
+                                    action_blocked=execution_context["action_blocked"]
+                                )
+                            else:
+                                result = self.typed_tool_runtime.validate_result(
+                                    "combat_step.calculate_damage", result
+                                )
+                                self.execution_logger.add_conditional_skip(task_id, task["when_result"]["task_id"])
+
 
                         elif step_name == "check_death":
-                            result = self.combat_step_agent.check_death(
+                            result = self.typed_tool_runtime.call("combat_step.check_death", self.combat_step_agent.check_death,
                                 game_state=game_state,
                                 target=target,
                                 hit=combat_context["hit"],
@@ -1145,7 +1161,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "apply_combat_result":
-                            result = self.combat_step_agent.apply_combat_result(
+                            result = self.typed_tool_runtime.call("combat_step.apply_combat_result", self.combat_step_agent.apply_combat_result,
                                 game_state=game_state,
                                 target=target,
                                 hit=combat_context["hit"],
@@ -1167,16 +1183,27 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "calculate_target_reaction":
-                            result = self.combat_step_agent.calculate_target_reaction(
-                                game_state=game_state,
-                                target=target,
-                                hit=combat_context["hit"],
-                                target_defeated=combat_context["target_defeated"],
-                                action_blocked=execution_context["action_blocked"]
+                            result = skipped_result(
+                                task, completed_tasks, execution_context["action_blocked"]
                             )
+                            if result is None:
+                                result = self.typed_tool_runtime.call(
+                                    "combat_step.calculate_target_reaction", self.combat_step_agent.calculate_target_reaction,
+                                    game_state=game_state,
+                                    target=target,
+                                    hit=combat_context["hit"],
+                                    target_defeated=combat_context["target_defeated"],
+                                    action_blocked=execution_context["action_blocked"]
+                                )
+                            else:
+                                result = self.typed_tool_runtime.validate_result(
+                                    "combat_step.calculate_target_reaction", result
+                                )
+                                self.execution_logger.add_conditional_skip(task_id, task["when_result"]["task_id"])
+
 
                         elif step_name == "apply_target_reaction":
-                            result = self.combat_step_agent.apply_target_reaction(
+                            result = self.typed_tool_runtime.call("combat_step.apply_target_reaction", self.combat_step_agent.apply_target_reaction,
                                 game_state=game_state,
                                 target=target,
                                 reaction_type=combat_context["reaction_type"],
@@ -1235,7 +1262,7 @@ class ExecutionEngine:
                         if execution_context["action_blocked"]:
                             result = self.build_blocked_action_result(execution_context)
                         else:
-                            result = self.combat_agent.execute(game_state, target=target)
+                            result = self.high_level_tool_runtime.call("combat.execute", self.combat_agent.execute, game_state=game_state, target=target)
 
                         self.apply_state_updates(
                             updates=result["state_updates"],
@@ -1253,7 +1280,7 @@ class ExecutionEngine:
                         persuasion_context = execution_context["persuasion_context"]
 
                         if step_name == "analyze_relationship":
-                            result = self.persuasion_step_agent.analyze_relationship(
+                            result = self.typed_tool_runtime.call("persuasion_step.analyze_relationship", self.persuasion_step_agent.analyze_relationship,
                                 game_state=game_state,
                                 target=target,
                                 relevant_memory=execution_context["semantic_memory_results"],
@@ -1261,21 +1288,21 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "analyze_reputation":
-                            result = self.persuasion_step_agent.analyze_reputation(
+                            result = self.typed_tool_runtime.call("persuasion_step.analyze_reputation", self.persuasion_step_agent.analyze_reputation,
                                 game_state=game_state,
                                 relevant_memory=execution_context["semantic_memory_results"],
                                 action_blocked=execution_context["action_blocked"]
                             )
 
                         elif step_name == "calculate_persuasion_chance":
-                            result = self.persuasion_step_agent.calculate_persuasion_chance(
+                            result = self.typed_tool_runtime.call("persuasion_step.calculate_persuasion_chance", self.persuasion_step_agent.calculate_persuasion_chance,
                                 relationship_score=persuasion_context["relationship_score"],
                                 reputation_score=persuasion_context["reputation_score"],
                                 action_blocked=execution_context["action_blocked"]
                             )
 
                         elif step_name == "apply_persuasion_result":
-                            result = self.persuasion_step_agent.apply_persuasion_result(
+                            result = self.typed_tool_runtime.call("persuasion_step.apply_persuasion_result", self.persuasion_step_agent.apply_persuasion_result,
                                 game_state=game_state,
                                 target=target,
                                 persuasion_success=persuasion_context["persuasion_success"],
@@ -1379,7 +1406,7 @@ class ExecutionEngine:
                         if execution_context["action_blocked"]:
                             result = self.build_blocked_action_result(execution_context)
                         else:
-                            result = self.persuasion_agent.execute(game_state)
+                            result = self.high_level_tool_runtime.call("persuasion.execute", self.persuasion_agent.execute, game_state=game_state)
 
                         self.apply_state_updates(
                             updates=result["state_updates"],
@@ -1397,7 +1424,7 @@ class ExecutionEngine:
                         dialogue_context = execution_context["dialogue_context"]
 
                         if step_name == "analyze_npc_attitude":
-                            result = self.dialogue_step_agent.analyze_npc_attitude(
+                            result = self.typed_tool_runtime.call("dialogue_step.analyze_npc_attitude", self.dialogue_step_agent.analyze_npc_attitude,
                                 game_state=game_state,
                                 target=target,
                                 relevant_memory=(
@@ -1408,7 +1435,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "analyze_dialogue_context":
-                            result = self.dialogue_step_agent.analyze_dialogue_context(
+                            result = self.typed_tool_runtime.call("dialogue_step.analyze_dialogue_context", self.dialogue_step_agent.analyze_dialogue_context,
                                 game_state=game_state,
                                 target=target,
                                 player_input=player_input,
@@ -1417,7 +1444,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "choose_dialogue_strategy":
-                            result = self.dialogue_step_agent.choose_dialogue_strategy(
+                            result = self.typed_tool_runtime.call("dialogue_step.choose_dialogue_strategy", self.dialogue_step_agent.choose_dialogue_strategy,
                                 npc_attitude=dialogue_context["npc_attitude"],
                                 dialogue_topic=dialogue_context["dialogue_topic"],
                                 dialogue_tone=dialogue_context["dialogue_tone"],
@@ -1426,7 +1453,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "apply_dialogue_result":
-                            step_result = self.dialogue_step_agent.apply_dialogue_result(
+                            step_result = self.typed_tool_runtime.call("dialogue_step.apply_dialogue_result", self.dialogue_step_agent.apply_dialogue_result,
                                 game_state=game_state,
                                 target=target,
                                 npc_attitude=dialogue_context["npc_attitude"],
@@ -1481,7 +1508,7 @@ class ExecutionEngine:
                                 )
                             )
 
-                            dialogue_decision = self.dialogue_agent.execute(
+                            dialogue_decision = self.high_level_tool_runtime.call("dialogue.execute", self.dialogue_agent.execute,
                                 game_state=decision_state,
                                 target=target,
                                 player_input=player_input,
@@ -1498,12 +1525,12 @@ class ExecutionEngine:
                             player_input=player_input,
                             )
 
-                            generated_result = self.dialogue_generator_agent.execute(
+                            generated_result = self.high_level_tool_runtime.call("dialogue_generator.execute", self.dialogue_generator_agent.execute,
                                 dialogue_result=dialogue_decision,
                                 game_state=self.game_state_manager.get_state()
                             )
 
-                            validated_result = self.dialogue_validator_agent.validate(
+                            validated_result = self.high_level_tool_runtime.call("dialogue_validator.validate", self.dialogue_validator_agent.validate,
                                 generated_result=generated_result,
                                 dialogue_decision=dialogue_decision,
                                 game_state=self.game_state_manager.get_state()
@@ -1564,7 +1591,7 @@ class ExecutionEngine:
                             )
                         )
 
-                        dialogue_decision = self.dialogue_agent.execute(
+                        dialogue_decision = self.high_level_tool_runtime.call("dialogue.execute", self.dialogue_agent.execute,
                             game_state=game_state,
                             target=target,
                             player_input=player_input,
@@ -1595,11 +1622,11 @@ class ExecutionEngine:
                             expected_version=state_version,
                         )
 
-                        result = self.dialogue_generator_agent.execute(
+                        result = self.high_level_tool_runtime.call("dialogue_generator.execute", self.dialogue_generator_agent.execute,
                             dialogue_result=dialogue_decision,
                             game_state=self.game_state_manager.get_state()
                         )
-                        result = self.dialogue_validator_agent.validate(
+                        result = self.high_level_tool_runtime.call("dialogue_validator.validate", self.dialogue_validator_agent.validate,
                             generated_result=result,
                             dialogue_decision=dialogue_decision,
                             game_state=self.game_state_manager.get_state(),
@@ -1620,7 +1647,7 @@ class ExecutionEngine:
                         event_context = execution_context["event_context"]
 
                         if step_name == "calculate_event_probabilities":
-                            result = self.event_agent.calculate_event_probabilities(
+                            result = self.typed_tool_runtime.call("event_step.calculate_event_probabilities", self.event_agent.calculate_event_probabilities,
                                 game_state=game_state,
                                 player_input=player_input,
                                 requested_location=target,
@@ -1628,12 +1655,12 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "sample_event":
-                            result = self.event_agent.sample_event(
+                            result = self.typed_tool_runtime.call("event_step.sample_event", self.event_agent.sample_event,
                                 event_probabilities=event_context["event_probabilities"]
                             )
 
                         elif step_name == "check_event_plausibility":
-                            result = self.event_agent.check_event_plausibility(
+                            result = self.typed_tool_runtime.call("event_step.check_event_plausibility", self.event_agent.check_event_plausibility,
                                 selected_event=event_context["selected_event"],
                                 requested_location=event_context["requested_location"],
                                 game_state=game_state,
@@ -1641,7 +1668,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "detect_conflict":
-                            result = self.event_agent.detect_conflict(
+                            result = self.typed_tool_runtime.call("event_step.detect_conflict", self.event_agent.detect_conflict,
                                 selected_event=event_context["selected_event"],
                                 event_plausible=event_context["event_plausible"],
                                 game_state=game_state,
@@ -1650,7 +1677,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "escalate_conflict":
-                            result = self.event_agent.escalate_conflict(
+                            result = self.typed_tool_runtime.call("event_step.escalate_conflict", self.event_agent.escalate_conflict,
                                 conflict_detected=event_context["conflict_detected"],
                                 conflict_type=event_context["conflict_type"],
                                 conflict_severity=event_context["conflict_severity"],
@@ -1661,7 +1688,7 @@ class ExecutionEngine:
                             )
 
                         elif step_name == "apply_event_result":
-                            result = self.event_agent.apply_event_result(
+                            result = self.typed_tool_runtime.call("event_step.apply_event_result", self.event_agent.apply_event_result,
                                 selected_event=event_context["selected_event"],
                                 event_plausible=event_context["event_plausible"],
                                 requested_location=event_context["requested_location"],
@@ -1699,7 +1726,7 @@ class ExecutionEngine:
                                 ).strip()
 
                         elif step_name == "generate_followup_event":
-                            result = self.event_agent.generate_followup_event(
+                            result = self.typed_tool_runtime.call("event_step.generate_followup_event", self.event_agent.generate_followup_event,
                                 final_event=event_context["final_event"],
                                 conflict_detected=event_context["conflict_detected"],
                                 conflict_type=event_context["conflict_type"],
@@ -1730,7 +1757,7 @@ class ExecutionEngine:
                         if execution_context["action_blocked"]:
                             result = self.build_blocked_action_result(execution_context)
                         else:
-                            result = self.exploration_agent.execute(
+                            result = self.high_level_tool_runtime.call("exploration.execute", self.exploration_agent.execute,
                                 game_state,
                                 player_input=player_input
                             )
@@ -1760,6 +1787,7 @@ class ExecutionEngine:
                                 self.tavern_agent,
                                 player_input,
                                 target=target,
+                                tool_runtime=self.high_level_tool_runtime,
                             )
                             if result.get("success") and result.get("data", {}).get("relationship_event"):
                                 self.reconcile_pending_npc_events()
@@ -1897,7 +1925,7 @@ class ExecutionEngine:
                             ]
                         )
 
-                        narrative = self.narrative_agent.generate(
+                        narrative = self.high_level_tool_runtime.call("narrative.generate", self.narrative_agent.generate,
                             player_input=player_input,
                             intent=intent,
                             target=target,

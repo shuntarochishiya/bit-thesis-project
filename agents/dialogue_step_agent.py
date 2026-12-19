@@ -15,7 +15,7 @@ class DialogueStepAgent:
         self,
         game_state: Dict[str, Any],
         target: str,
-        relevant_memory: List[str],
+        relevant_memory: List[Any],
         action_blocked: bool = False
     ) -> Dict[str, Any]:
 

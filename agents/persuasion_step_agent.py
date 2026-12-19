@@ -197,7 +197,7 @@ class PersuasionStepAgent:
         target: str,
         persuasion_success: bool,
         persuasion_chance: int,
-        roll: int,
+        roll: int | None,
         player_input: str,
         action_blocked: bool = False,
         blocked_reason: str = ""

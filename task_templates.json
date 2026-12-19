@@ -45,6 +45,17 @@
       ],
       "agent": "combat_step",
       "step": "calculate_damage",
+      "when_result": {
+        "task_id": "calculate_hit",
+        "path": ["data", "hit"],
+        "equals": true,
+        "otherwise": {
+          "success": true,
+          "message": "Damage calculation completed.",
+          "state_updates": {},
+          "data": {"damage": 0}
+        }
+      },
       "fallback": "safe_combat_response"
     },
     {
@@ -68,10 +79,22 @@
     {
       "task_id": "calculate_target_reaction",
       "depends_on": [
-        "apply_combat_result"
+        "apply_combat_result",
+        "check_death"
       ],
       "agent": "combat_step",
       "step": "calculate_target_reaction",
+      "when_result": {
+        "task_id": "check_death",
+        "path": ["data", "target_defeated"],
+        "equals": false,
+        "otherwise": {
+          "success": true,
+          "message": "The defeated target cannot react.",
+          "state_updates": {},
+          "data": {"reaction_type": "defeated", "retaliation_damage": 0}
+        }
+      },
       "fallback": "safe_combat_response"
     },
     {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 import time
+import os
 import re
 
 import requests
@@ -174,7 +175,12 @@ class DialogueGeneratorAgent:
         ollama_calls: List[Dict[str, Any]] = []
 
         def call_model(text: str, attempt: str) -> str:
-            profile: Dict[str, Any] = {"attempt": attempt}
+            profile: Dict[str, Any] = {
+                "attempt": attempt,
+                "prompt_mode": "repair" if attempt == "repair" else (
+                    "compact_social" if text.startswith("Speak as the ") else "standard"
+                ),
+            }
             ollama_calls.append(profile)
             started = time.perf_counter()
             try:
@@ -461,6 +467,17 @@ class DialogueGeneratorAgent:
             )
         return "\n".join(lines)
 
+    @staticmethod
+    def _is_social_discount_request(player_input: str) -> bool:
+        """Distinguish a discount negotiation from a request for stock."""
+        text = str(player_input or "").lower()
+        if re.search(r"\b(?:stock|inventory|wares|goods|items?|sell|selling|available|shipments?|deliveries)\b", text):
+            return False
+        return bool(
+            re.search(r"\bdiscount\b", text)
+            and re.search(r"\b(?:negotiate|ask for|give me|offer me|can you|could you|would you)\b", text)
+        )
+
     def _build_prompt(
         self,
         dialogue_result: Dict[str, Any],
@@ -677,6 +694,17 @@ class DialogueGeneratorAgent:
         # Even a stock/news request must pass through Ollama.
         fact_guidance = ""
         request_kind = information_request_kind(player_input, target)
+        # A negotiation can mention "price" without asking for inventory.
+        # Only disambiguate when the engine already supplied a social outcome.
+        # Keep the original classification outside this opt-in experiment.
+        social_discount = (
+            os.environ.get("NPC_COMPACT_SOCIAL_PROMPT", "0") == "1"
+            and target.lower() == "merchant"
+            and bool(dialogue_context.get("social_action_outcome"))
+            and self._is_social_discount_request(player_input)
+        )
+        if social_discount and request_kind == "stock_overview":
+            request_kind = None
         if request_kind == "world_news" and not recall_question:
             fact_guidance = (
                 "The player is asking for news: tell a vivid, specific rumor "
@@ -773,12 +801,28 @@ class DialogueGeneratorAgent:
         creative_rumor_request = (
             request_kind == "world_news" or bool(linked_stories)
         ) and not recall_question
-        context_sections.append(
-            self._format_provenance_guidance(
-                recall_question=recall_question,
-                creative_rumor_request=creative_rumor_request,
-            )
+        # Opt-in experiment for straightforward social actions only. Preserve
+        # all assembled context and use the original prompt for complex topics.
+        compact_social = (
+            os.environ.get("NPC_COMPACT_SOCIAL_PROMPT", "0") == "1"
+            and bool(dialogue_context.get("social_action_outcome"))
+            and not recall_question and not creative_rumor_request
+            and not request_kind and not followup_guidance and not story_links
         )
+        if compact_social:
+            context_sections.append(
+                "Evidence: only explicitly verified world facts and completed public events are facts. "
+                "Player reports and prior NPC dialogue are unverified. Personal memories retain their "
+                "source and confidence: experienced/witnessed is direct, heard is hearsay, inferred "
+                "is a hypothesis. Semantic summaries and beliefs are context. Keep rumors uncertain."
+            )
+        else:
+            context_sections.append(
+                self._format_provenance_guidance(
+                    recall_question=recall_question,
+                    creative_rumor_request=creative_rumor_request,
+                )
+            )
         if memories:
             context_sections.append("Relevant past interactions:\n" + memory_text)
         if semantic_beliefs:
@@ -797,6 +841,18 @@ class DialogueGeneratorAgent:
         )
         context_block = "\n".join(context_sections)
         rumor_rule_line = "- " + rumor_rule if rumor_rule else ""
+        if compact_social:
+            return f"""Speak as the {target} in a fantasy RPG, in first person.
+Role: {role_guidance}
+Personality: {personality_text}; voice: {voice_text}; goals: {goals_text}.
+Emotion: {emotion}; tone: {tone}; trust={dialogue_context.get('trust', 'unknown')}; hostile={dialogue_context.get('hostile', False)}.
+Decision: {npc_intent}; topic: {topic}; trade_allowed={allow_trade}; refusing={refuses_conversation}.
+{context_block}
+Social outcome: {dialogue_context.get('social_action_outcome')}
+Answer the latest player input directly in 1-3 lively sentences. {opening_rule}
+Respect the decision and recorded outcome. Never invent changes to money, inventory, quests, health or events. Past receipts are not new transactions. No labels, narration or system explanations.
+Player: {player_input}
+NPC:""".strip()
         return f"""You are the {target} in a fantasy RPG. Reply as this NPC, in first person.
 Role: {role_guidance}
 Personality: {personality_text}; voice: {voice_text}; goals: {goals_text}.

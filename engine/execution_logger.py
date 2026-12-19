@@ -26,6 +26,7 @@ class ExecutionLogger:
             "task_timings": [],
             "social_response_timings": [],
             "ollama_calls": [],
+            "conditional_skips": [],
             "dag_profile": None,
             "consequence_decision": None,
             "state_before": state_before,
@@ -123,6 +124,12 @@ class ExecutionLogger:
                 "task_id": str(task_id),
                 "agent": str(agent_type),
                 "seconds": round(max(0.0, float(seconds)), 6),
+            })
+
+    def add_conditional_skip(self, task_id: str, dependency: str) -> None:
+        if self.logs:
+            self.logs[-1]["conditional_skips"].append({
+                "task_id": task_id, "dependency": dependency
             })
 
     def add_ollama_calls(self, calls: List[Dict[str, Any]]) -> None:

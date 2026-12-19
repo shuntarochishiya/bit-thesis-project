@@ -6,17 +6,20 @@ never be made in this callback. A failed SQLite CAS propagates as an error;
 never blindly replay a committed action after a timeout.
 """
 from uuid import uuid4
+from engine.high_level_tool_runtime import HighLevelToolRuntime
 
 
 class TavernTransactionRejected(RuntimeError):
     """The manager rejected a computed tavern state update."""
 
 
-def commit_tavern_action(manager, tavern_agent, player_input, target=None):
+def commit_tavern_action(manager, tavern_agent, player_input, target=None, tool_runtime=None):
     result_holder = {}
 
     def compute(current_state):
-        result = tavern_agent.execute(current_state, player_input=player_input)
+        runtime = tool_runtime or HighLevelToolRuntime()
+        result = runtime.call("tavern.execute", tavern_agent.execute,
+                              game_state=current_state, player_input=player_input)
         if not isinstance(result, dict) or not isinstance(result.get("state_updates"), dict):
             raise ValueError("TavernAgent returned an invalid action result")
         data = result.get("data") or {}

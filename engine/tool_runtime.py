@@ -23,6 +23,7 @@ class RuntimeToolSpec:
     # Validation is deliberately narrow: no coercion of values returned by agents.
     output_types: tuple[tuple[str, type], ...] = ()
     transient_retries: int = 0
+    input_types: tuple[tuple[str, type | tuple[type, ...]], ...] = ()
 
 
 PRECONDITION_SPEC = RuntimeToolSpec(
@@ -32,6 +33,8 @@ PRECONDITION_SPEC = RuntimeToolSpec(
     required_output=("success", "message", "state_updates"),
     output_types=(("success", bool), ("message", str), ("state_updates", dict)),
     transient_retries=0,
+    input_types=(("intent", str), ("target", (str, type(None))),
+                 ("game_state", dict), ("player_input", str)),
 )
 
 
@@ -45,6 +48,9 @@ class ToolRuntime:
         for field in spec.required_input:
             if field not in inputs:
                 raise ToolRuntimeError(f"{spec.name}: missing input {field!r}")
+        for field, expected in spec.input_types:
+            if field in inputs and not isinstance(inputs[field], expected):
+                raise ToolRuntimeError(f"{spec.name}: invalid input type for {field!r}")
         if "game_state" in inputs and not isinstance(inputs["game_state"], dict):
             raise ToolRuntimeError(f"{spec.name}: game_state must be a dict")
 

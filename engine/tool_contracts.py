@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from engine.task_conditions import validate_condition
+
 
 @dataclass(frozen=True)
 class ToolContract:
@@ -83,3 +85,4 @@ class ToolContractRegistry:
             if not isinstance(parallel_safe, bool):
                 raise ValueError(f"Task {task_id!r} has a non-boolean parallel_safe flag.")
             self.contracts[agent].validate(task)
+            validate_condition(task)
