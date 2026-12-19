@@ -4,6 +4,7 @@ from typing import Dict, Any, List, Callable
 from uuid import uuid4
 import copy
 import time
+from contextlib import contextmanager
 
 from state.game_state_manager import GameStateManager
 from state.npc_state_manager import NPCStateManager
@@ -404,6 +405,17 @@ class ExecutionEngine:
         )
         return any(marker in text for marker in apology_markers)
 
+    @contextmanager
+    def _profile_social_response_stage(self, stage: str):
+        """Time a nested social-dialogue stage, including exceptions."""
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.execution_logger.add_social_response_timing(
+                stage, time.perf_counter() - start
+            )
+
     def _build_npc_social_response(
         self,
         target: str,
@@ -419,7 +431,8 @@ class ExecutionEngine:
         NarrativeGenerationAgent must not invent locations or scene details for
         NPC social interactions.
         """
-        episodic_memories = self._retrieve_npc_episodic_memory(target, limit=5)
+        with self._profile_social_response_stage("episodic_memory"):
+            episodic_memories = self._retrieve_npc_episodic_memory(target, limit=5)
 
         relevant_memory: List[Any] = list(
             execution_context.get("semantic_memory_results", [])
@@ -443,14 +456,15 @@ class ExecutionEngine:
 
         _, social_state_version = self.game_state_manager.get_state_with_version()
 
-        dialogue_decision = self.dialogue_agent.execute(
-            game_state=self.game_state_manager.get_state(),
-            target=target,
-            player_input=player_input,
-            relevant_memory=relevant_memory,
-            consequence_result=social_consequence,
-            npc_context=self._build_npc_dialogue_context(target),
-        )
+        with self._profile_social_response_stage("dialogue_decision"):
+            dialogue_decision = self.dialogue_agent.execute(
+                game_state=self.game_state_manager.get_state(),
+                target=target,
+                player_input=player_input,
+                relevant_memory=relevant_memory,
+                consequence_result=social_consequence,
+                npc_context=self._build_npc_dialogue_context(target),
+            )
 
         dialogue_decision = self._attach_working_dialogue_memory(
             dialogue_decision=dialogue_decision,
@@ -466,27 +480,34 @@ class ExecutionEngine:
                 dialogue_context["episodic_memories"] = episodic_memories
                 dialogue_context["social_action_outcome"] = outcome_note
 
-        generated_result = self.dialogue_generator_agent.execute(
-            dialogue_result=dialogue_decision,
-            game_state=self.game_state_manager.get_state(),
-        )
+        with self._profile_social_response_stage("dialogue_generation"):
+            generated_result = self.dialogue_generator_agent.execute(
+                dialogue_result=dialogue_decision,
+                game_state=self.game_state_manager.get_state(),
+            )
 
-        validated_result = self.dialogue_validator_agent.validate(
-            generated_result=generated_result,
-            dialogue_decision=dialogue_decision,
-            game_state=self.game_state_manager.get_state(),
-        )
+        generated_data = generated_result.get("data")
+        if isinstance(generated_data, dict):
+            self.execution_logger.add_ollama_calls(generated_data.get("ollama_calls", []))
 
-        self.apply_state_updates(
-            updates=dialogue_decision.get("state_updates", {}),
-            source="DialogueAgent",
-            reason=dialogue_decision.get(
-                "message",
-                "Structured NPC social response",
-            ),
-            snapshot_id=snapshot_id,
-            expected_version=social_state_version,
-        )
+        with self._profile_social_response_stage("dialogue_validation"):
+            validated_result = self.dialogue_validator_agent.validate(
+                generated_result=generated_result,
+                dialogue_decision=dialogue_decision,
+                game_state=self.game_state_manager.get_state(),
+            )
+
+        with self._profile_social_response_stage("dialogue_state_updates"):
+            self.apply_state_updates(
+                updates=dialogue_decision.get("state_updates", {}),
+                source="DialogueAgent",
+                reason=dialogue_decision.get(
+                    "message",
+                    "Structured NPC social response",
+                ),
+                snapshot_id=snapshot_id,
+                expected_version=social_state_version,
+            )
 
         return validated_result.get(
             "player_response",
@@ -607,14 +628,15 @@ class ExecutionEngine:
 
         return " ".join(parts)
 
-    @staticmethod
     def _print_task_timing(
+        self,
         task_id: str,
         agent_type: str,
         elapsed_seconds: float
     ) -> None:
-        """Prints the execution time of one DAG task."""
+        """Print and retain the same measured task timing."""
 
+        self.execution_logger.add_task_timing(task_id, agent_type, elapsed_seconds)
         print(
             f"[TASK TIME] "
             f"{task_id:<35} "
@@ -622,15 +644,16 @@ class ExecutionEngine:
             f"{elapsed_seconds:>8.3f}s"
         )
 
-    @staticmethod
     def _print_turn_profile(
+        self,
         turn_started: float,
         task_timings: List[Dict[str, Any]],
         architecture_trace: Dict[str, Any] | None = None,
     ) -> None:
-        """Prints a summary of all task timings for the current turn."""
+        """Print and retain the measured DAG wall-clock profile."""
 
         total_seconds = time.perf_counter() - turn_started
+        self.execution_logger.set_dag_profile(total_seconds)
 
         print("\n" + "-" * 72)
         print("[TURN PROFILE SUMMARY]")
@@ -1274,6 +1297,18 @@ class ExecutionEngine:
                                 expected_version=state_version,
                             )
 
+                            # Record the deterministic outcome before optional
+                            # LLM dialogue generation can fail or time out.
+                            self.execution_logger.add_persuasion_trace(
+                                task_id=task_id,
+                                step=step_name,
+                                result=result,
+                                action_blocked=execution_context["action_blocked"],
+                                blocked_reason=execution_context["consequence_result"].get(
+                                    "reason", ""
+                                ),
+                            )
+
                             result_data = result.get("data", {})
                             relationship_event = result_data.get(
                                 "relationship_event"
@@ -1322,6 +1357,17 @@ class ExecutionEngine:
 
                         else:
                             raise Exception(f"Unknown persuasion step: {step_name}")
+
+                        if step_name != "apply_persuasion_result":
+                            self.execution_logger.add_persuasion_trace(
+                                task_id=task_id,
+                                step=step_name,
+                                result=result,
+                                action_blocked=execution_context["action_blocked"],
+                                blocked_reason=execution_context["consequence_result"].get(
+                                    "reason", ""
+                                ),
+                            )
 
                         if "data" in result:
                             persuasion_context.update(result["data"])

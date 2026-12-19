@@ -22,6 +22,11 @@ class ExecutionLogger:
             "dag_execution_levels": [],
             "errors": [],
             "semantic_memory_results": [],
+            "persuasion_trace": [],
+            "task_timings": [],
+            "social_response_timings": [],
+            "ollama_calls": [],
+            "dag_profile": None,
             "consequence_decision": None,
             "state_before": state_before,
             "state_after": None,
@@ -61,6 +66,92 @@ class ExecutionLogger:
 
     def set_memory_event(self, memory_event: str):
         self.logs[-1]["memory_event"] = memory_event
+
+    def add_persuasion_trace(
+        self,
+        task_id: str,
+        step: str,
+        result: Dict[str, Any],
+        action_blocked: bool = False,
+        blocked_reason: str = "",
+    ) -> None:
+        """Record a compact, non-memory diagnostic trace for persuasion steps."""
+        if not self.logs:
+            return
+
+        allowed_data = {
+            "relationship_score",
+            "relationship_modifier",
+            "reputation_score",
+            "reputation_modifier",
+            "persuasion_chance",
+            "roll",
+            "persuasion_success",
+            "social_action",
+            "relationship_event",
+        }
+        allowed_updates = {
+            "merchant_discount_percent",
+            "relationship_with_merchant",
+            "merchant_hostile",
+            "world_mood",
+        }
+        data = result.get("data", {})
+        updates = result.get("state_updates", {})
+
+        self.logs[-1]["persuasion_trace"].append({
+            "task_id": str(task_id),
+            "step": str(step),
+            "success": bool(result.get("success", False)),
+            "message": str(result.get("message", "")),
+            "data": {
+                key: value for key, value in data.items()
+                if key in allowed_data
+            } if isinstance(data, dict) else {},
+            "state_updates": {
+                key: value for key, value in updates.items()
+                if key in allowed_updates
+            } if isinstance(updates, dict) else {},
+            "action_blocked": bool(action_blocked),
+            "blocked_reason": str(blocked_reason or "") if action_blocked else "",
+        })
+
+    def add_task_timing(self, task_id: str, agent_type: str, seconds: float) -> None:
+        """Store measured task time for the current turn, not planned cost."""
+        if self.logs:
+            self.logs[-1]["task_timings"].append({
+                "task_id": str(task_id),
+                "agent": str(agent_type),
+                "seconds": round(max(0.0, float(seconds)), 6),
+            })
+
+    def add_ollama_calls(self, calls: List[Dict[str, Any]]) -> None:
+        if self.logs and isinstance(calls, list):
+            self.logs[-1]["ollama_calls"].extend(dict(call) for call in calls if isinstance(call, dict))
+
+    def add_social_response_timing(self, stage: str, seconds: float) -> None:
+        """Only stage names and durations, never prompts or NPC memory."""
+        if self.logs:
+            self.logs[-1]["social_response_timings"].append({
+                "stage": str(stage),
+                "seconds": round(max(0.0, float(seconds)), 6),
+            })
+
+    def set_dag_profile(self, seconds: float) -> None:
+        """Store execution time including scheduler / setup overhead."""
+        if not self.logs:
+            return
+        task_timings = self.logs[-1]["task_timings"]
+        total = max(0.0, float(seconds))
+        task_sum = sum(entry["seconds"] for entry in task_timings)
+        self.logs[-1]["dag_profile"] = {
+            "total_seconds": round(total, 6),
+            "task_sum_seconds": round(task_sum, 6),
+            # Tasks in read-only batches may overlap. This is not a
+            # partition of total wall time and may be negative.
+            "unattributed_wall_seconds": round(total - task_sum, 6),
+            "task_count": len(task_timings),
+        }
 
     def set_semantic_memory_results(self, semantic_memory_results: List[str]):
         self.logs[-1]["semantic_memory_results"] = semantic_memory_results

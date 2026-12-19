@@ -9,6 +9,9 @@ from pydantic import BaseModel, Field
 
 from orchestration.orchestration_agent import OrchestrationAgent
 from reset_support import reset_dialogue, reset_all
+from engine.merchant_transaction import (
+    catalog_for_state, purchase_item, MerchantPurchaseRejected
+)
 
 
 app = FastAPI(
@@ -45,6 +48,11 @@ class InteractionResponse(BaseModel):
     response: str
     state: dict[str, Any]
     context: dict[str, Any]
+
+
+class MerchantPurchaseRequest(BaseModel):
+    item_id: str = Field(..., min_length=1)
+    request_id: str = Field(..., min_length=1, max_length=128)
 
 
 class LocationRequest(BaseModel):
@@ -160,6 +168,31 @@ def sync_location(data: LocationRequest) -> dict[str, Any]:
     }
 
 
+@app.get("/merchant/catalog")
+def merchant_catalog() -> dict[str, Any]:
+    with turn_lock:
+        return catalog_for_state(game.game_state_manager.get_state())
+
+
+@app.post("/merchant/purchase")
+def merchant_purchase(data: MerchantPurchaseRequest) -> dict[str, Any]:
+    try:
+        with turn_lock:
+            receipt = purchase_item(
+                game.game_state_manager,
+                item_id=data.item_id,
+                request_id=data.request_id,
+            )
+            state = game.game_state_manager.get_state()
+    except MerchantPurchaseRejected as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        # Do not retry with a NEW request_id after a 500/timeout; check
+        # /state or resend the SAME request_id once storage is healthy.
+        raise HTTPException(status_code=500, detail="Merchant transaction failed") from exc
+    return {"success": True, "receipt": receipt, "state": state}
+
+
 @app.get("/state")
 def get_state() -> dict[str, Any]:
     return {"state": dict(game.game_state_manager.get_state())}
@@ -168,6 +201,44 @@ def get_state() -> dict[str, Any]:
 @app.get("/context")
 def get_context() -> dict[str, Any]:
     return {"context": dict(game.context_manager.get_context())}
+
+
+@app.get("/debug/last-turn")
+def get_last_turn_diagnostics() -> dict[str, Any]:
+    """Return compact local-development diagnostics for the most recent turn.
+
+    Semantic-memory contents and full game state are intentionally excluded.
+    """
+    with turn_lock:
+        log = game.execution_logger.get_last_log()
+        if not log:
+            return {"available": False}
+
+        return {
+            "available": True,
+            "recognized_intent": log.get("recognized_intent"),
+            "target": log.get("target"),
+            "executed_tasks": list(log.get("executed_tasks", [])),
+            "fallbacks_used": list(log.get("fallbacks_used", [])),
+            "errors": list(log.get("errors", [])),
+            "consequence_decision": log.get("consequence_decision"),
+            "persuasion_trace": list(log.get("persuasion_trace", [])),
+            "task_timings": list(log.get("task_timings", [])),
+            "social_response_timings": list(log.get("social_response_timings", [])),
+            "ollama_calls": list(log.get("ollama_calls", [])),
+            "dag_profile": log.get("dag_profile"),
+            "state_changes": {
+                key: value
+                for key, value in log.get("state_changes", {}).items()
+                if key in {
+                    "merchant_discount_percent",
+                    "relationship_with_merchant",
+                    "merchant_hostile",
+                    "player_reputation",
+                    "world_mood",
+                }
+            },
+        }
 
 
 @app.get("/npc/{npc_id}")

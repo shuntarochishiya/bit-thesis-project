@@ -267,8 +267,15 @@ class PersuasionStepAgent:
                 )
 
             elif "discount" in text or "cheaper" in text or "price" in text:
+                # One-use discount for the merchant only. Re-negotiating may
+                # improve, but never silently remove, an unspent offer.
+                discount = min(20, max(10, (persuasion_chance // 10) * 2))
+                updates["merchant_discount_percent"] = max(
+                    int(game_state.get("merchant_discount_percent", 0)), discount
+                )
                 message = (
-                    f"The persuasion succeeds. The merchant agrees to offer a better price. "
+                    f"The persuasion succeeds. The merchant offers a "
+                    f"{updates['merchant_discount_percent']}% discount on the next purchase. "
                     f"Chance was {persuasion_chance}%, roll was {roll}."
                 )
 

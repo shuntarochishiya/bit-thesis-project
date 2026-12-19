@@ -33,6 +33,8 @@ class GameStateManager:
             "merchant_health": 100,
             "relationship_with_merchant": 50,
             "merchant_hostile": False,
+            "merchant_discount_percent": 0,
+            "merchant_purchase_receipts": [],
 
             "bartender_health": 100,
             "relationship_with_bartender": 50,
@@ -387,6 +389,7 @@ class GameStateManager:
             "bartender_health": (0, 100),
 
             "gold": (0, 999999),
+            "merchant_discount_percent": (0, 20),
 
             "relationship_with_merchant": (0, 100),
             "relationship_with_bartender": (0, 100),
@@ -415,6 +418,7 @@ class GameStateManager:
 
         list_fields = [
             "inventory",
+            "merchant_purchase_receipts",
             "active_conflicts",
             "pending_events",
             "pending_npc_events",
@@ -425,6 +429,21 @@ class GameStateManager:
             if not isinstance(state.get(field), list):
                 return False
 
+        # Receipt IDs form a durable idempotency ledger.
+        receipts = state.get("merchant_purchase_receipts", [])
+        if not isinstance(receipts, list) or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("request_id"), str)
+            or not item["request_id"]
+            or not isinstance(item.get("item_id"), str)
+            or type(item.get("paid_price")) is not int
+            or item["paid_price"] <= 0
+            for item in receipts
+        ):
+            return False
+        ids = [item["request_id"] for item in receipts]
+        if len(ids) != len(set(ids)):
+            return False
         return True
 
     def validate_state(self) -> bool:

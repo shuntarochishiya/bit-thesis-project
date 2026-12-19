@@ -171,9 +171,25 @@ class DialogueGeneratorAgent:
         # Ollama. Grounding facts are supplied in the prompt and checked again
         # after generation. Only errors/unsafe output use deterministic text.
         start_time = time.perf_counter()
+        ollama_calls: List[Dict[str, Any]] = []
+
+        def call_model(text: str, attempt: str) -> str:
+            profile: Dict[str, Any] = {"attempt": attempt}
+            ollama_calls.append(profile)
+            started = time.perf_counter()
+            try:
+                reply = self._call_ollama(text, profile=profile)
+                profile["status"] = "ok"
+                return reply
+            except Exception as error:
+                profile["status"] = "error"
+                profile["error_type"] = type(error).__name__
+                raise
+            finally:
+                profile["wall_seconds"] = round(time.perf_counter() - started, 6)
 
         try:
-            generated_reply = self._call_ollama(prompt)
+            generated_reply = call_model(prompt, "initial")
 
             # Keep a complete portion of the model's answer when possible.
             # Do not replace ordinary unpunctuated dialogue unnecessarily.
@@ -260,7 +276,7 @@ class DialogueGeneratorAgent:
                 repair_prompt = self._build_repair_prompt(
                     data, dialogue_context, game_state, validation["reason"]
                 )
-                repaired = self._call_ollama(repair_prompt)
+                repaired = call_model(repair_prompt, "repair")
                 if self._reply_looks_truncated(repaired):
                     repaired = self._salvage_complete_reply(repaired)
                 repair_validation = check_full(repaired)
@@ -290,6 +306,7 @@ class DialogueGeneratorAgent:
                 relevant_memories=relevant_memories,
                 validation=validation,
                 memory_diagnostics=memory_diagnostics,
+                ollama_calls=ollama_calls,
             )
 
         except Exception as error:
@@ -323,6 +340,7 @@ class DialogueGeneratorAgent:
                 },
                 generation_error=str(error),
                 memory_diagnostics=memory_diagnostics,
+                ollama_calls=ollama_calls,
             )
 
     @staticmethod
@@ -872,7 +890,8 @@ NPC:""".strip()
 
     def _call_ollama(
         self,
-        prompt: str
+        prompt: str,
+        profile: Optional[Dict[str, Any]] = None,
     ) -> str:
         payload = {
             "model": self.model_name,
@@ -955,6 +974,33 @@ NPC:""".strip()
             if generation_seconds > 0
             else 0.0
         )
+
+        if profile is not None:
+            # Missing provider fields remain unknown. Ollama durations are in ns.
+            def duration_seconds(key: str) -> Optional[float]:
+                value = result.get(key)
+                return round(value / 1_000_000_000, 6) if isinstance(value, (int, float)) and value >= 0 else None
+
+            def count(key: str) -> Optional[int]:
+                value = result.get(key)
+                return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+            eval_ns = result.get("eval_duration")
+            tokens = count("eval_count")
+            profile.update({
+                "prompt_characters": len(prompt),
+                "request_seconds": round(request_seconds, 6),
+                "load_seconds": duration_seconds("load_duration"),
+                "prompt_eval_seconds": duration_seconds("prompt_eval_duration"),
+                "eval_seconds": duration_seconds("eval_duration"),
+                "total_seconds": duration_seconds("total_duration"),
+                "prompt_tokens": count("prompt_eval_count"),
+                "cached_prompt_tokens": count("prompt_eval_cached_count"),
+                "generated_tokens": tokens,
+                "tokens_per_second": round(tokens * 1_000_000_000 / eval_ns, 2)
+                    if tokens is not None and isinstance(eval_ns, (int, float)) and eval_ns > 0 else None,
+                "done_reason": result.get("done_reason"),
+            })
 
         if self.debug:
             print("\n[OLLAMA PROFILE]")
@@ -1625,6 +1671,7 @@ NPC:""".strip()
         validation: Dict[str, Any],
         generation_error: Optional[str] = None,
         memory_diagnostics: Optional[Dict[str, int]] = None,
+        ollama_calls: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         original_data = dialogue_result.get(
             "data",
@@ -1650,6 +1697,7 @@ NPC:""".strip()
                 else None
             ),
             "generation_time_seconds": generation_time,
+            "ollama_calls": list(ollama_calls or []),
             "retrieved_memory_count": len(relevant_memories),
             "memory_context_sources": dict(memory_diagnostics or {
                 "semantic": 0, "personal": 0, "total": len(relevant_memories)
