@@ -226,6 +226,7 @@ def get_last_turn_diagnostics() -> dict[str, Any]:
             "task_timings": list(log.get("task_timings", [])),
             "social_response_timings": list(log.get("social_response_timings", [])),
             "ollama_calls": list(log.get("ollama_calls", [])),
+            "conditional_skips": list(log.get("conditional_skips", [])),
             "dag_profile": log.get("dag_profile"),
             "state_changes": {
                 key: value
@@ -285,3 +286,10 @@ def reset_all_endpoint(data: ResetRequest) -> dict[str, Any]:
             status_code=500,
             detail=f"Full reset failed: {exc}",
         ) from exc
+
+
+# Optional Unity shop endpoints.
+from engine.shop_service import create_shop_router
+app.include_router(create_shop_router(game.game_state_manager, turn_lock))
+from engine.inventory_service import create_inventory_router
+app.include_router(create_inventory_router(game.game_state_manager, turn_lock))
