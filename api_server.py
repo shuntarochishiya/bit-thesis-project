@@ -293,3 +293,7 @@ from engine.shop_service import create_shop_router
 app.include_router(create_shop_router(game.game_state_manager, turn_lock))
 from engine.inventory_service import create_inventory_router
 app.include_router(create_inventory_router(game.game_state_manager, turn_lock))
+
+# Real-time Unity combat shares the same versioned state as inventory.
+from engine.realtime_combat import create_realtime_combat_router
+app.include_router(create_realtime_combat_router(game.game_state_manager, turn_lock))
